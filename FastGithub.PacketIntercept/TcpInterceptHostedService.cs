@@ -47,10 +47,36 @@ namespace FastGithub.PacketIntercept
         /// <returns></returns>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            var requiredInterceptors = this.tcpInterceptors.Where(item => item.NeedsIntercept).ToArray();
+            PacketInterceptRuntimeState.Tracker.ConfigureTcpRedirects(requiredInterceptors.Length);
+            if (requiredInterceptors.Length == 0)
+            {
+                return;
+            }
+
+            var degradationTipLogged = 0;
+            var tasks = requiredInterceptors.Select(item => this.RunInterceptorAsync(item, stoppingToken, () =>
+            {
+                if (Interlocked.Exchange(ref degradationTipLogged, 1) == 0)
+                {
+                    this.LogDegradationHint();
+                }
+            }));
+
+            await Task.WhenAll(tasks);
+            PacketInterceptRuntimeState.Tracker.MarkTcpStopped();
+        }
+
+        /// <summary>
+        /// 独立运行单个 TCP 端口改写拦截器：
+        /// 原实现直接 await Task.WhenAll，若其中 1 个拦截器打开 WinDivert 失败而其它仍在循环，
+        /// 失败会被 WhenAll 无限期掩盖、既不打日志也不上报降级态；独立捕获后可立即感知局部失效。
+        /// </summary>
+        private async Task RunInterceptorAsync(ITcpInterceptor interceptor, CancellationToken stoppingToken, Action logHintOnce)
+        {
             try
             {
-                var tasks = this.tcpInterceptors.Select(item => item.InterceptAsync(stoppingToken));
-                await Task.WhenAll(tasks);
+                await interceptor.InterceptAsync(stoppingToken);
             }
             catch (OperationCanceledException)
             {
@@ -61,21 +87,26 @@ namespace FastGithub.PacketIntercept
             catch (Exception ex)
             {
                 // 与 dns 拦截器同理：拦截失败不再拖垮整个进程，降级为正向代理模式存活
-                this.logger.LogError(ex, "tcp拦截器异常，透明拦截模式已失效");
+                PacketInterceptRuntimeState.Tracker.MarkTcpInterceptorDegraded(interceptor.Name, ex.Message);
+                this.logger.LogError(ex, $"tcp拦截器 {interceptor.Name} 异常，透明拦截模式已失效");
+                logHintOnce();
+            }
+        }
 
-                // 与 dns 拦截器同理：只有正向代理真的在监听，这个指引才成立
-                var listenedPort = HttpProxyRuntimeState.ListenedPort;
-                if (listenedPort != null)
-                {
-                    this.logger.LogWarning(
-                        $"请将系统代理设置为 http://127.0.0.1:{listenedPort} 后继续使用（PAC地址见启动日志）");
-                }
-                else
-                {
-                    this.logger.LogWarning(
-                        $"正向代理也未启动（tcp端口{this.httpProxyPort}被占用），" +
-                        $"请修改配置文件中 {nameof(FastGithubOptions.HttpProxyPort)} 换一个空闲端口后重启");
-                }
+        private void LogDegradationHint()
+        {
+            // 与 dns 拦截器同理：只有正向代理真的在监听，这个指引才成立
+            var listenedPort = HttpProxyRuntimeState.ListenedPort;
+            if (listenedPort != null)
+            {
+                this.logger.LogWarning(
+                    $"请将系统代理设置为 http://127.0.0.1:{listenedPort} 后继续使用（PAC地址见启动日志）");
+            }
+            else
+            {
+                this.logger.LogWarning(
+                    $"正向代理也未启动（tcp端口{this.httpProxyPort}被占用），" +
+                    $"请修改配置文件中 {nameof(FastGithubOptions.HttpProxyPort)} 换一个空闲端口后重启");
             }
         }
     }

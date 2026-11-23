@@ -1,12 +1,15 @@
-﻿using System;
+﻿using Newtonsoft.Json;
+using System;
 using System.Configuration;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace FastGithub.UI
 {
@@ -18,7 +21,13 @@ namespace FastGithub.UI
         private readonly System.Windows.Forms.NotifyIcon notifyIcon;
         private readonly System.Windows.Forms.MenuItem pickIp;
         private readonly System.Windows.Forms.MenuItem restoreIp;
+        private readonly CancellationTokenSource diagnosticsCts = new CancellationTokenSource();
+        private volatile DiagnosticsSnapshot? latestDiagnostics;
+        private volatile bool backendUnreachable;
+        private bool isInterceptDegraded;
+        private bool degradedBalloonShown;
         private bool closed;
+        private const int MaxNotifyIconTextLength = 63;
         private const string FASTGITHUB_UI = "FastGithub.UI";
         private const string RELEASES_URI = "https://github.com/yuan71058/FastGithub/releases";
 
@@ -99,6 +108,224 @@ namespace FastGithub.UI
             {
                 this.Hide();
             }
+
+            // 无论窗口是否初始最小化，都同步渲染状态条并开始监测后端真实拦截态，
+            // 以便在 WinDivert 被安全软件拦截时及时更新托盘提示与告警。
+            this.ApplyRunModeStatus();
+            if (string.IsNullOrEmpty(Program.BackendStartError))
+            {
+                _ = this.MonitorRunModeAsync(this.diagnosticsCts.Token);
+            }
+        }
+
+        private void InvokeOnUi(Action action)
+        {
+            if (this.closed || this.Dispatcher.HasShutdownStarted)
+            {
+                return;
+            }
+
+            if (this.Dispatcher.CheckAccess())
+            {
+                action();
+                return;
+            }
+
+            this.Dispatcher.InvokeAsync(() =>
+            {
+                if (this.closed == false && this.Dispatcher.HasShutdownStarted == false)
+                {
+                    action();
+                }
+            });
+        }
+
+        private async Task MonitorRunModeAsync(CancellationToken cancellationToken)
+        {
+            var consecutiveFailures = 0;
+            try
+            {
+                while (cancellationToken.IsCancellationRequested == false)
+                {
+                    var snapshot = await this.FetchDiagnosticsAsync(cancellationToken);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    TimeSpan nextDelay;
+                    if (snapshot != null)
+                    {
+                        consecutiveFailures = 0;
+                        this.latestDiagnostics = snapshot;
+                        this.backendUnreachable = false;
+                        this.InvokeOnUi(this.ApplyRunModeStatus);
+
+                        var mode = snapshot.PacketIntercept?.Mode;
+                        var stillStarting = string.Equals(mode, "starting", StringComparison.OrdinalIgnoreCase);
+                        nextDelay = stillStarting ? TimeSpan.FromSeconds(1d) : TimeSpan.FromSeconds(30d);
+                    }
+                    else
+                    {
+                        consecutiveFailures++;
+                        if (consecutiveFailures >= 5 && this.backendUnreachable == false)
+                        {
+                            this.backendUnreachable = true;
+                            this.InvokeOnUi(this.ApplyRunModeStatus);
+                        }
+
+                        nextDelay = consecutiveFailures < 5
+                            ? TimeSpan.FromSeconds(1d)
+                            : TimeSpan.FromSeconds(10d);
+                    }
+
+                    await Task.Delay(nextDelay, cancellationToken);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 窗口关闭时正常结束诊断轮询。
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"运行态诊断轮询异常：{ex.Message}");
+            }
+        }
+
+        private async Task<DiagnosticsSnapshot?> FetchDiagnosticsAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                using var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
+                using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3d) };
+                using var response = await client.GetAsync($"{AppPorts.UiHttpBaseUrl}/diagnostics", cancellationToken);
+                if (response.IsSuccessStatusCode == false)
+                {
+                    return null;
+                }
+
+                var json = await response.Content.ReadAsStringAsync();
+                return JsonConvert.DeserializeObject<DiagnosticsSnapshot>(json);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private void ApplyRunModeStatus()
+        {
+            if (this.closed)
+            {
+                return;
+            }
+
+            var presentation = DiagnosticsSnapshot.BuildPresentation(
+                this.latestDiagnostics,
+                Program.BackendStartError,
+                this.backendUnreachable,
+                FASTGITHUB_UI);
+
+            this.isInterceptDegraded = presentation.IsDegraded;
+            this.RunModeStatusBar.Background = ToBrush(presentation.BackgroundHex);
+            this.RunModeDot.Fill = ToBrush(presentation.DotHex);
+            this.RunModeText.Foreground = ToBrush(presentation.ForegroundHex);
+            this.RunModeText.Text = presentation.StatusText;
+            this.RunModeAction.Foreground = ToBrush(presentation.ForegroundHex);
+            this.RunModeAction.ToolTip = "查看透明拦截、CA 证书与正向代理诊断说明";
+            this.RunModeStatusBar.ToolTip = presentation.StatusToolTip;
+            this.notifyIcon.Text = TruncateNotifyText(presentation.TrayText);
+
+            if (this.latestDiagnostics?.PacketIntercept?.Mode == "degraded" &&
+                this.degradedBalloonShown == false &&
+                this.notifyIcon.Visible)
+            {
+                this.degradedBalloonShown = true;
+                var proxyPort = this.latestDiagnostics.Listeners?.HttpProxyPort;
+                var tip = proxyPort.HasValue
+                    ? $"已以管理员启动，但 WinDivert 透明拦截失效（多为安全软件拦截）。已降级为正向代理 http://127.0.0.1:{proxyPort.Value}。"
+                    : "已以管理员启动，但 WinDivert 透明拦截失效且正向代理未启动，请打开主窗口查看诊断详情。";
+                this.notifyIcon.ShowBalloonTip(5000, FASTGITHUB_UI, tip, System.Windows.Forms.ToolTipIcon.Warning);
+            }
+        }
+
+        private async void RunModeAction_Click(object sender, RoutedEventArgs e)
+        {
+            this.RunModeAction.IsEnabled = false;
+            try
+            {
+                if (string.IsNullOrEmpty(Program.BackendStartError))
+                {
+                    var snapshot = await this.FetchDiagnosticsAsync(this.diagnosticsCts.Token);
+                    if (this.closed)
+                    {
+                        return;
+                    }
+
+                    if (snapshot != null)
+                    {
+                        this.latestDiagnostics = snapshot;
+                        this.backendUnreachable = false;
+                    }
+                    else if (this.latestDiagnostics == null)
+                    {
+                        this.backendUnreachable = true;
+                    }
+
+                    this.ApplyRunModeStatus();
+                }
+
+                if (this.closed)
+                {
+                    return;
+                }
+
+                var detail = DiagnosticsSnapshot.BuildDetailMessage(
+                    this.latestDiagnostics,
+                    Program.BackendStartError,
+                    this.backendUnreachable);
+                var icon = this.isInterceptDegraded || this.latestDiagnostics?.CaCert?.Trusted == false
+                    ? MessageBoxImage.Warning
+                    : MessageBoxImage.Information;
+                MessageBox.Show(this, detail, FASTGITHUB_UI, MessageBoxButton.OK, icon);
+            }
+            catch (OperationCanceledException)
+            {
+                // 窗口关闭期间取消即时诊断。
+            }
+            catch (ObjectDisposedException)
+            {
+                // 窗口关闭后释放 CancellationTokenSource。
+            }
+            finally
+            {
+                if (this.closed == false)
+                {
+                    this.RunModeAction.IsEnabled = true;
+                }
+            }
+        }
+
+        private static SolidColorBrush ToBrush(string rgb)
+        {
+            var color = ColorConverter.ConvertFromString(rgb) is Color c ? c : Colors.Transparent;
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
+
+        private static string TruncateNotifyText(string text)
+        {
+            if (text.Length <= MaxNotifyIconTextLength)
+            {
+                return text;
+            }
+
+            return text.Substring(0, MaxNotifyIconTextLength);
         }
 
         /// <summary>
@@ -371,10 +598,13 @@ namespace FastGithub.UI
                         // 只在窗口原本是可见状态时才提示，避免每次点 X 都弹一次。
                         if (this.notifyIcon.Visible)
                         {
+                            var hideMessage = this.isInterceptDegraded
+                                ? "已隐藏到托盘（当前透明拦截未生效，详情请打开主窗口查看）。要退出请右键托盘图标并选择「关闭应用」。"
+                                : "已隐藏到托盘，GitHub 仍在加速。要退出请右键托盘图标并选择「关闭应用」。";
                             this.notifyIcon.ShowBalloonTip(
                                 3000,
                                 FASTGITHUB_UI,
-                                "已隐藏到托盘，GitHub 仍在加速。要退出请右键托盘图标并选择「关闭应用」。",
+                                hideMessage,
                                 System.Windows.Forms.ToolTipIcon.Info);
                         }
 
@@ -392,6 +622,14 @@ namespace FastGithub.UI
         protected override void OnClosed(EventArgs e)
         {
             this.closed = true;
+            try
+            {
+                this.diagnosticsCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            this.diagnosticsCts.Dispose();
             this.notifyIcon.Icon = null;
             this.notifyIcon.Dispose();
             base.OnClosed(e);

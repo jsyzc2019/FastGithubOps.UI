@@ -148,11 +148,22 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <Border Grid.Row="0" Padding="12,6" BorderThickness="0,0,0,1"
+        <!-- 常驻运行状态条：始终以管理员权限进入 UI（方案 A+），
+             但实时接入后端 /diagnostics 展示 WinDivert 透明拦截与 CA 证书的真实状态，
+             避免「已提权但驱动被安全软件拦截」时误导用户。 -->
+        <Border x:Name="RunModeStatusBar" Grid.Row="0" Padding="12,6" BorderThickness="0,0,0,1"
                 Background="{DynamicResource {x:Static SystemColors.ControlBrushKey}}"
                 BorderBrush="{DynamicResource {x:Static SystemColors.ControlDarkBrushKey}}">
-            <TextBlock Text="以管理员身份运行" FontSize="12"
-                       Foreground="{DynamicResource {x:Static SystemColors.ControlTextBrushKey}}"/>
+            <DockPanel LastChildFill="True">
+                <Ellipse x:Name="RunModeDot" DockPanel.Dock="Left" Width="9" Height="9" Margin="0,0,8,0"
+                         VerticalAlignment="Center" Fill="#6B7280"/>
+                <Button x:Name="RunModeAction" DockPanel.Dock="Right" Margin="8,0,0,0" Padding="8,2"
+                        Background="Transparent" BorderThickness="0" Cursor="Hand" FontSize="12"
+                        VerticalAlignment="Center" Content="状态说明" Click="RunModeAction_Click"/>
+                <TextBlock x:Name="RunModeText" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap"
+                           Text="已以管理员权限启动 · 正在确认透明拦截状态…"
+                           Foreground="{DynamicResource {x:Static SystemColors.ControlTextBrushKey}}"/>
+            </DockPanel>
         </Border>
 
         <TabControl Grid.Row="1" Style="{StaticResource TabControlWithUnderLineStyle}" Foreground="Black" Background="Transparent" BorderBrush="Transparent" BorderThickness="0">

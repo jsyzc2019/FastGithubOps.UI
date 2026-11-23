@@ -263,13 +263,14 @@ namespace FastGithub
                 });
             });
 
-            // 诊断：一次看清"证书是否真的被信任"与"IP健康度闭环是否在工作"。
-            // 这两个状态失效时的外部表现都只是"网络不好"，没有这个端点就只能靠猜。
+            // 诊断：一次看清"证书是否真的被信任"、"透明拦截是否真的激活"与"IP健康度闭环是否在工作"。
+            // 这几个状态失效时的外部表现都只是"网络不好"，没有这个端点就只能靠猜。
             app.MapGet("/diagnostics", context =>
             {
                 var certService = context.RequestServices.GetRequiredService<CertService>();
                 var resolver = context.RequestServices.GetRequiredService<IDomainResolver>();
                 var options = context.RequestServices.GetRequiredService<IOptions<AppOptions>>().Value;
+                var intercept = PacketInterceptRuntimeState.GetSnapshot();
 
                 var report = new Dictionary<string, object?>
                 {
@@ -287,6 +288,16 @@ namespace FastGithub
                         sshPort = GlobalListener.SshPort,
                         gitPort = GlobalListener.GitPort,
                         httpProxyPort = Configuration.HttpProxyRuntimeState.ListenedPort
+                    },
+                    ["packetIntercept"] = new
+                    {
+                        mode = intercept.Mode,
+                        dnsStatus = intercept.DnsStatus,
+                        dnsError = intercept.DnsError,
+                        tcpStatus = intercept.TcpStatus,
+                        tcpError = intercept.TcpError,
+                        activeTcpRedirectCount = intercept.ActiveTcpRedirectCount,
+                        expectedTcpRedirectCount = intercept.ExpectedTcpRedirectCount
                     },
                     ["ipHealth"] = new
                     {

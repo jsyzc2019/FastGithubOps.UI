@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Logging;
+﻿using FastGithub.Configuration;
+using Microsoft.Extensions.Logging;
 using System;
 using System.ComponentModel;
 using System.Net;
@@ -20,6 +21,12 @@ namespace FastGithub.PacketIntercept.Tcp
         private readonly ushort oldServerPort;
         private readonly ushort newServerPort;
         private readonly ILogger logger;
+
+        /// <inheritdoc/>
+        public string Name => $"{this.GetType().Name}({this.oldServerPort}->{this.newServerPort})";
+
+        /// <inheritdoc/>
+        public bool NeedsIntercept => this.oldServerPort != this.newServerPort;
 
         /// <summary>
         /// tcp拦截器
@@ -53,6 +60,9 @@ namespace FastGithub.PacketIntercept.Tcp
             using var divert = new WinDivert(this.filter, WinDivertLayer.Network);
             using var packet = new WinDivertPacket();
             using var addr = new WinDivertAddress();
+
+            // WinDivert 句柄真正打开后再标记该端口改写拦截器生效。
+            PacketInterceptRuntimeState.Tracker.MarkTcpInterceptorActive(this.Name);
 
             if (Socket.OSSupportsIPv4)
             {

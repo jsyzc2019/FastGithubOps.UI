@@ -19,6 +19,11 @@ namespace FastGithub.UI
         private const int ElevationRequired = 740;
         private const int ErrorCancelled = 1223;
 
+        /// <summary>
+        /// 后端进程启动失败时的错误摘要；为 null 表示已成功拉起后端进程。
+        /// </summary>
+        internal static string? BackendStartError { get; private set; }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -230,6 +235,7 @@ namespace FastGithub.UI
             {
                 // UseShellExecute 为 false 时直接创建进程。启动失败时 Windows 会提供原生错误码。
                 using var process = Process.Start(startInfo);
+                BackendStartError = null;
                 return 0;
             }
             catch (Win32Exception ex)
@@ -240,6 +246,7 @@ namespace FastGithub.UI
 
         private static int ReportBackendStartFailure(bool scheduledStart, Exception error, int exitCode)
         {
+            BackendStartError = error.Message;
             WriteUiError("StartFastGithub", error, terminating: scheduledStart);
             if (scheduledStart == false)
             {

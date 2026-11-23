@@ -64,6 +64,9 @@ namespace FastGithub.PacketIntercept.Dns
             using var packet = new WinDivertPacket();
             using var addr = new WinDivertAddress();
 
+            // WinDivert 句柄真正打开后才标记 DNS 透明拦截生效。
+            PacketInterceptRuntimeState.Tracker.MarkDnsActive();
+
             DnsFlushResolverCache();
             cancellationToken.Register(DnsFlushResolverCache);
 

@@ -105,6 +105,9 @@ namespace FastGithub
             failed += DohEndpointSelfTest.Run();
             failed += TelemetryPolicySelfTest.Run();
 
+            // 透明拦截运行态聚合与冲突恢复幂等门控自检
+            failed += PacketInterceptStateSelfTest.Run();
+
             Console.WriteLine(failed == 0
                 ? "=== 自检全部通过 ==="
                 : $"=== 自检失败 {failed} 项 ===");
