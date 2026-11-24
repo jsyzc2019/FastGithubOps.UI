@@ -28,6 +28,10 @@ namespace FastGithub.Http
         private readonly GitHubConnectionStatus? gitHubConnectionStatus;
 
         private readonly record struct ConnectionCandidate(IPAddress Address, bool IsFixed);
+        private readonly record struct ConnectionAttempt(ConnectionCandidate Candidate, Stream? Stream, bool Verified, Exception? Error);
+
+        // v2.6.8 的日志记录中，正常 TCP + TLS 建连可接近一秒。
+        private static readonly TimeSpan candidateStagger = TimeSpan.FromSeconds(1d);
 
         // 默认单IP建连预算（TCP+TLS）。跨境链路 RTT 差异极大：github.com 交互请求常在 5s 左右，
         // 而 raw.githubusercontent.com / codeload.github.com 这类承载大文件、git 对象的域名
@@ -42,10 +46,10 @@ namespace FastGithub.Http
         /// </summary>
         private TimeSpan ConnectBudget => this.domainConfig.ConnectTimeout ?? this.defaultConnectTimeout;
 
-        // 通常至多串行尝试 3 个候选。固定池用完这 3 次后，仍允许一次动态回退。
+        // 通常至多尝试 3 个候选。固定池用完这 3 次后，仍允许一次动态回退。
         private const int MAX_TRY_COUNT = 3;
 
-        // 串行尝试候选的总建连预算（不是单IP 的预算）。
+        // 所有候选共享的建连时限。
         // <para>
         // 单IP 预算 12s × 3 个候选 = 最坏 36s，再叠加 5xx 重试与响应等待，
         // 实测出现过单条请求耗时 75s（POST .../rum responded 202 in 75411ms）——
@@ -315,14 +319,17 @@ namespace FastGithub.Http
             }
 
             // 只有固定和动态池起初都没有可用地址时，才恢复对黑名单内地址的试探。
-            if (fixedCandidates.Count == 0 && dynamicCandidates.Count == 0)
+            var retryBlacklisted = fixedCandidates.Count == 0 && dynamicCandidates.Count == 0;
+            if (retryBlacklisted)
             {
                 dynamicCandidates.AddRange(blacklisted);
             }
 
             // 三条固定地址全失败时额外允许一个动态候选。实际拨号仍受同一个总时限约束。
             var fallbackLimit = Math.Max(1, MAX_TRY_COUNT - fixedAttempts);
-            if (await TryConnectAsync(dynamicCandidates.Take(fallbackLimit).ToArray(), totalConnectBudget, fixedAttempts > 0) is { } dynamicStream)
+            var stagger = fixedAddresses.Length == 0 && retryBlacklisted == false;
+            if (await TryConnectAsync(dynamicCandidates.Take(fallbackLimit).ToArray(), totalConnectBudget,
+                isFallback: fixedAttempts > 0, stagger: stagger) is { } dynamicStream)
             {
                 return dynamicStream;
             }
@@ -360,7 +367,8 @@ namespace FastGithub.Http
                 return candidate;
             }
 
-            async ValueTask<Stream?> TryConnectAsync(IReadOnlyList<ConnectionCandidate> candidates, TimeSpan deadline, bool isFallback = false)
+            async ValueTask<Stream?> TryConnectAsync(IReadOnlyList<ConnectionCandidate> candidates, TimeSpan deadline,
+                bool isFallback = false, bool stagger = false)
             {
                 for (var index = 0; index < candidates.Count; index++)
                 {
@@ -371,20 +379,41 @@ namespace FastGithub.Http
                         break;
                     }
 
-                    // 每次拨号均分该阶段的剩余时间，慢候选给后续候选留出尝试机会。
-                    var slice = remainingBudget / (candidates.Count - index);
-                    var budget = this.ConnectBudget < slice ? this.ConnectBudget : slice;
-                    var candidate = candidates[index];
+                    var budget = GetAttemptBudget(remainingBudget, candidates.Count - index);
+                    ConnectionAttempt result;
+                    if (index == 0 && stagger && candidates.Count > 1)
+                    {
+                        var (firstResult, backupStarted) = await TryStaggeredConnectAsync(
+                            candidates[0], candidates[1], budget, deadline, candidates.Count - 1);
+                        result = firstResult;
+                        if (backupStarted)
+                        {
+                            index++;
+                        }
+                    }
+                    else
+                    {
+                        result = await DialCandidateAsync(candidates[index], budget, totalTokenSource.Token);
+                    }
 
+                    if (totalTokenSource.IsCancellationRequested)
+                    {
+                        result.Stream?.Dispose();
+                        cancellationToken.ThrowIfCancellationRequested();
+                        break;
+                    }
+
+                    if (result.Stream is not { } stream)
+                    {
+                        ReportAttemptFailure(result);
+                        continue;
+                    }
+
+                    var candidate = result.Candidate;
                     try
                     {
-                        using var attemptTimeout = CancellationTokenSource.CreateLinkedTokenSource(totalTokenSource.Token);
-                        attemptTimeout.CancelAfter(budget);
-                        attempted++;
-                        var (stream, verified) = await connect(new IPEndPoint(candidate.Address, endPoint.Port), attemptTimeout.Token);
-
                         // HTTPS 完成 TLS 验证后才回写健康度。纯 HTTP 建连保持中性。
-                        if (verified)
+                        if (result.Verified)
                         {
                             this.domainResolver.ReportSuccess(endPoint, candidate.Address);
                             this.gitHubConnectionStatus?.Record(endPoint.Host, candidate.Address, candidate.IsFixed, fixedAddresses.Length > 0);
@@ -395,26 +424,125 @@ namespace FastGithub.Http
                         }
                         return stream;
                     }
-                    catch (OperationCanceledException)
+                    catch
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (totalTimeoutSource.IsCancellationRequested)
-                        {
-                            break;
-                        }
-
-                        this.domainResolver.ReportFailure(endPoint, candidate.Address);
-                        innerExceptions.Add(new HttpConnectTimeoutException(candidate.Address));
-                    }
-                    catch (Exception ex)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        this.domainResolver.ReportFailure(endPoint, candidate.Address);
-                        innerExceptions.Add(ex);
+                        stream.Dispose();
+                        throw;
                     }
                 }
 
                 return null;
+            }
+
+            TimeSpan GetAttemptBudget(TimeSpan remainingBudget, int remainingCandidates)
+            {
+                var slice = remainingBudget / remainingCandidates;
+                return this.ConnectBudget < slice ? this.ConnectBudget : slice;
+            }
+
+            async Task<(ConnectionAttempt Result, bool BackupStarted)> TryStaggeredConnectAsync(
+                ConnectionCandidate preferred, ConnectionCandidate backup, TimeSpan firstBudget,
+                TimeSpan deadline, int remainingCandidates)
+            {
+                CancellationTokenSource? race = CancellationTokenSource.CreateLinkedTokenSource(totalTokenSource.Token);
+                try
+                {
+                    var first = DialCandidateAsync(preferred, firstBudget, race.Token);
+                    if (first.IsCompleted || await Task.WhenAny(first, Task.Delay(candidateStagger, race.Token)) == first ||
+                        race.IsCancellationRequested)
+                    {
+                        race.Cancel();
+                        return (await first, false);
+                    }
+
+                    // 备用拨号按启动时的剩余预算分配时间，为后续候选留出份额。
+                    var remainingBudget = deadline - Stopwatch.GetElapsedTime(startedAt);
+                    if (remainingBudget <= TimeSpan.Zero)
+                    {
+                        return (await first, false);
+                    }
+
+                    var backupBudget = GetAttemptBudget(remainingBudget, remainingCandidates);
+                    var second = DialCandidateAsync(backup, backupBudget, race.Token);
+                    var completed = await Task.WhenAny(first, second);
+                    var pending = completed == first ? second : first;
+                    var result = await completed;
+                    if (result.Stream == null)
+                    {
+                        ReportAttemptFailure(result);
+                        return (await pending, true);
+                    }
+
+                    // 取消回调和迟到连接的释放都由后台清理接管。
+                    var raceToCleanUp = race;
+                    var cancellation = raceToCleanUp.CancelAsync();
+                    race = null;
+                    _ = Task.Run(() => this.DisposeUnusedConnectionAsync(pending, cancellation, raceToCleanUp));
+                    return (result, true);
+                }
+                finally
+                {
+                    race?.Dispose();
+                }
+            }
+
+            async Task<ConnectionAttempt> DialCandidateAsync(ConnectionCandidate candidate, TimeSpan budget, CancellationToken stoppingToken)
+            {
+                using var attemptTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                attemptTimeout.CancelAfter(budget);
+                try
+                {
+                    attemptTimeout.Token.ThrowIfCancellationRequested();
+                    attempted++;
+                    var (stream, verified) = await connect(new IPEndPoint(candidate.Address, endPoint.Port), attemptTimeout.Token);
+                    return new ConnectionAttempt(candidate, stream, verified, null);
+                }
+                catch (Exception ex)
+                {
+                    if (stoppingToken.IsCancellationRequested)
+                    {
+                        return new ConnectionAttempt(candidate, null, false, null);
+                    }
+
+                    var error = ex is OperationCanceledException ? new HttpConnectTimeoutException(candidate.Address) : ex;
+                    return new ConnectionAttempt(candidate, null, false, error);
+                }
+            }
+
+            void ReportAttemptFailure(ConnectionAttempt attempt)
+            {
+                if (attempt.Error is { } error && totalTokenSource.IsCancellationRequested == false)
+                {
+                    this.domainResolver.ReportFailure(endPoint, attempt.Candidate.Address);
+                    innerExceptions.Add(error);
+                }
+            }
+        }
+
+        private async Task DisposeUnusedConnectionAsync(Task<ConnectionAttempt> attempt, Task cancellation, CancellationTokenSource race)
+        {
+            using (race)
+            {
+                try
+                {
+                    var result = await attempt;
+                    result.Stream?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    this.logger?.LogDebug(ex, "释放未采用的备用建连失败");
+                }
+                finally
+                {
+                    try
+                    {
+                        await cancellation;
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger?.LogDebug(ex, "取消未采用的备用建连失败");
+                    }
+                }
             }
         }
 
