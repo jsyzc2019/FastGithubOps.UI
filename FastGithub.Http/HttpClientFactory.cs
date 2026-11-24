@@ -16,14 +16,14 @@ namespace FastGithub.Http
         private readonly ILogger<HttpClientHandler> handlerLogger;
 
         /// <summary>
-        /// 首次生命周期
+        /// 某个缓存键首次创建的处理器在 10 秒后退出缓存。
         /// </summary>
-        private readonly TimeSpan firstLiftTime = TimeSpan.FromSeconds(10d);
+        private readonly TimeSpan initialHandlerLifetime = TimeSpan.FromSeconds(10d);
 
         /// <summary>
-        /// 非首次生命周期
+        /// 此后为同一键创建的处理器在 100 秒后退出缓存。
         /// </summary>
-        private readonly TimeSpan nextLifeTime = TimeSpan.FromSeconds(100d);
+        private readonly TimeSpan replacementHandlerLifetime = TimeSpan.FromSeconds(100d);
 
         /// <summary>
         /// LifetimeHttpHandler清理器
@@ -31,9 +31,9 @@ namespace FastGithub.Http
         private readonly LifetimeHttpHandlerCleaner httpHandlerCleaner = new();
 
         /// <summary>
-        /// LazyOf(LifetimeHttpHandler)缓存
+        /// 按域名和域名配置缓存处理器。并发取同一个键时，由 Lazy 创建共享实例。
         /// </summary>
-        private readonly ConcurrentDictionary<LifeTimeKey, Lazy<LifetimeHttpHandler>> httpHandlerLazyCache = new();
+        private readonly ConcurrentDictionary<HttpHandlerCacheKey, Lazy<LifetimeHttpHandler>> httpHandlerLazyCache = new();
 
 
         /// <summary>
@@ -55,25 +55,25 @@ namespace FastGithub.Http
         /// <returns></returns>
         public HttpClient CreateHttpClient(string domain, DomainConfig domainConfig)
         {
-            var lifeTimeKey = new LifeTimeKey(domain, domainConfig);
-            var lifetimeHttpHandler = this.httpHandlerLazyCache.GetOrAdd(lifeTimeKey, CreateLifetimeHttpHandlerLazy).Value;
+            var cacheKey = new HttpHandlerCacheKey(domain, domainConfig);
+            var lifetimeHttpHandler = this.httpHandlerLazyCache.GetOrAdd(cacheKey, CreateLifetimeHttpHandlerLazy).Value;
             return new HttpClient(lifetimeHttpHandler, disposeHandler: false);
 
-            Lazy<LifetimeHttpHandler> CreateLifetimeHttpHandlerLazy(LifeTimeKey lifeTimeKey)
+            Lazy<LifetimeHttpHandler> CreateLifetimeHttpHandlerLazy(HttpHandlerCacheKey cacheKey)
             {
-                return new Lazy<LifetimeHttpHandler>(() => this.CreateLifetimeHttpHandler(lifeTimeKey, this.firstLiftTime), true);
+                return new Lazy<LifetimeHttpHandler>(() => this.CreateLifetimeHttpHandler(cacheKey, this.initialHandlerLifetime), true);
             }
         }
 
         /// <summary>
         /// 创建LifetimeHttpHandler
         /// </summary>
-        /// <param name="lifeTimeKey"></param>
-        /// <param name="lifeTime"></param>
+        /// <param name="cacheKey"></param>
+        /// <param name="lifetime"></param>
         /// <returns></returns>
-        private LifetimeHttpHandler CreateLifetimeHttpHandler(LifeTimeKey lifeTimeKey, TimeSpan lifeTime)
+        private LifetimeHttpHandler CreateLifetimeHttpHandler(HttpHandlerCacheKey cacheKey, TimeSpan lifetime)
         {
-            return new LifetimeHttpHandler(this.domainResolver, lifeTimeKey, lifeTime, this.OnLifetimeHttpHandlerDeactivate,
+            return new LifetimeHttpHandler(this.domainResolver, cacheKey, lifetime, this.OnLifetimeHttpHandlerDeactivate,
                 this.handlerLogger, this.gitHubConnectionStatus);
         }
 
@@ -83,13 +83,14 @@ namespace FastGithub.Http
         /// <param name="lifetimeHttpHandler">httpHandler</param>
         private void OnLifetimeHttpHandlerDeactivate(LifetimeHttpHandler lifetimeHttpHandler)
         {
-            var lifeTimeKey = lifetimeHttpHandler.LifeTimeKey;
-            this.httpHandlerLazyCache[lifeTimeKey] = CreateLifetimeHttpHandlerLazy(lifeTimeKey);
+            var cacheKey = lifetimeHttpHandler.CacheKey;
+            // 新请求取替代实例。旧实例交给清理器，等待持有它的客户端释放引用。
+            this.httpHandlerLazyCache[cacheKey] = CreateLifetimeHttpHandlerLazy(cacheKey);
             this.httpHandlerCleaner.Add(lifetimeHttpHandler);
 
-            Lazy<LifetimeHttpHandler> CreateLifetimeHttpHandlerLazy(LifeTimeKey lifeTimeKey)
+            Lazy<LifetimeHttpHandler> CreateLifetimeHttpHandlerLazy(HttpHandlerCacheKey cacheKey)
             {
-                return new Lazy<LifetimeHttpHandler>(() => this.CreateLifetimeHttpHandler(lifeTimeKey, this.nextLifeTime), true);
+                return new Lazy<LifetimeHttpHandler>(() => this.CreateLifetimeHttpHandler(cacheKey, this.replacementHandlerLifetime), true);
             }
         }
     }

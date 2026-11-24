@@ -22,7 +22,7 @@ namespace FastGithub
     public static class KestrelServerExtensions
     {
         /// <summary>
-        /// 无限制
+        /// 取消请求体大小与请求、响应的最低传输速率限制。
         /// </summary>
         /// <param name="kestrel"></param>
         public static void NoLimit(this KestrelServerOptions kestrel)
@@ -87,7 +87,7 @@ namespace FastGithub
         }
 
         /// <summary>
-        /// 监听git协议代理代理
+        /// 监听 Git 协议反向代理。
         /// </summary>
         /// <param name="kestrel"></param>
         public static void ListenGitReverseProxy(this KestrelServerOptions kestrel)
@@ -156,7 +156,6 @@ namespace FastGithub
         /// 使用Tls中间件
         /// </summary>
         /// <param name="listen"></param>
-        /// <param name="configureOptions">https配置</param>
         /// <returns></returns>
         public static ListenOptions UseTls(this ListenOptions listen)
         {
@@ -170,10 +169,11 @@ namespace FastGithub
         /// 使用Tls中间件
         /// </summary>
         /// <param name="listen"></param>
-        /// <param name="configureOptions">https配置</param>
+        /// <param name="certFactory">按客户端握手中的服务器名获取服务端证书。</param>
         /// <returns></returns>
         private static ListenOptions UseTls(this ListenOptions listen, Func<string, X509Certificate2> certFactory)
         {
+            // 明文连接先注入临时 TLS 特性以绕过 HTTPS 中间件，随后清除此特性。
             var invadeMiddleware = listen.ApplicationServices.GetRequiredService<TlsInvadeMiddleware>();
             var restoreMiddleware = listen.ApplicationServices.GetRequiredService<TlsRestoreMiddleware>();
 

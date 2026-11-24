@@ -244,15 +244,7 @@ namespace FastGithub.DomainResolve
                     Volatile.Write(ref this.stateDirty, 1);
                 }
 
-                // 【关键修复】按需解析的结果必须回写缓存。
-                // 原实现只把地址 yield 给调用方就丢弃了，导致两个连带问题：
-                //   1) 同一域名的每个请求都要重走一遍完整解析链
-                //      （实测 v2.6.2 日志中 api.github.com 在 60 秒内被 DoH 解析 15 次）；
-                //   2) 更糟的是 DnsClient 内部按 (dns, 域名) 加了互斥信号量，
-                //      后台 TestSpeed 正在解析该域名时，真实请求只能排队等它做完，
-                //      25s 请求预算被后台测速白白吃掉 -> 504。
-                // 回写后，首个成功请求即让该域名对全进程生效，
-                // 后台测速退化为"排序优化"，不再与真实请求争抢。
+                // 结果边解析边交给调用方。调用方完整枚举且拿到地址后，才会更新候选缓存。
                 var resolved = new List<IPAddress>();
                 await foreach (var address in this.dnsClient.ResolveAsync(endPoint, fastSort: true, cancellationToken))
                 {
@@ -392,20 +384,19 @@ namespace FastGithub.DomainResolve
             {
                 var probed = await this.addressService.GetAddressesAsync(dnsEndPoint, oldAddresses, hostsOnly, cancellationToken);
 
-                // 【v2.6.13 A2】合并而非覆盖：本次探测只选出 1 个 IP 时（网络抖动常见），
-                // 旧候选仍保留在后作为兜底，避免"刷新后候选池塌缩为单点、随后该点被阻断
-                // 就整个域名不可用"。新结果优先，健康度排序会把好 IP 排前。
+                // 本轮探测结果优先，旧地址放在后面兜底。hostsOnly 只限制新增探测的来源，
+                // 合并步骤仍保留已有候选，避免刷新后只剩一个可尝试的地址。
                 var newAddresses = MergeAddresses(probed, oldAddresses);
                 this.dnsEndPointAddress[dnsEndPoint] = newAddresses;
                 Volatile.Write(ref this.stateDirty, 1);
                 onAddressCount(newAddresses.Length);
                 onDomainTested();
 
-                var oldSegmentums = oldAddresses.Take(MAX_IP_COUNT);
-                var newSegmentums = newAddresses.Take(MAX_IP_COUNT);
-                if (oldSegmentums.SequenceEqual(newSegmentums) == false)
+                var previousLeadingAddresses = oldAddresses.Take(MAX_IP_COUNT);
+                var currentLeadingAddresses = newAddresses.Take(MAX_IP_COUNT);
+                if (previousLeadingAddresses.SequenceEqual(currentLeadingAddresses) == false)
                 {
-                    var addressArray = string.Join(", ", newSegmentums.Select(item => item.ToString()));
+                    var addressArray = string.Join(", ", currentLeadingAddresses.Select(item => item.ToString()));
                     this.logger.LogInformation($"{dnsEndPoint.Host}:{dnsEndPoint.Port}->[{addressArray}]");
                 }
             }
@@ -425,7 +416,7 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 刷新所有域名的IP（清空缓存并重新解析测速）
+        /// 自动恢复时重置健康状态和解析缓存，保留 TCP 探测缓存后重新测速。
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns>刷新结果</returns>
@@ -433,25 +424,14 @@ namespace FastGithub.DomainResolve
         {
             this.logger.LogInformation("触发IP刷新：重新解析测速（保留探测缓存，避免失败时全量重探）");
 
-            // 主动解除所有域名的IP拉黑状态。
-            // 拉黑本身只在 BlacklistDuration 内自然过期，若不在刷新时清除，
-            // 一次网络瞬断导致的集体拉黑会让该域名在拉黑期内完全不可用；
-            // 而单域名冷却只有30秒，远短于2分钟拉黑时长，两者不配合就没有恢复路径。
+            // 清除已跟踪域名的健康状态，让上次被拉黑的候选有机会重新参与探测。
             foreach (var endPoint in this.dnsEndPointAddress.Keys)
             {
                 this.healthTracker.Reset(endPoint.Host);
             }
 
-            // 【关键】失败恢复路径下刻意不清探测缓存（addressElapsedCache）。
-            // 该缓存有 5 分钟有效期，清掉它会让下一轮测速对每个候选 IP 重新发起一次连接，
-            // 而本方法正是由"连接失败"触发的——于是形成正反馈：
-            //   连不上 → 清探测缓存 → 全量重探（数十次并发建连）→ 更像攻击流量 → 更容易被阻断 → 连不上
-            // 保留缓存让重探只发生在真正过期时，故障恢复的额外建连量被压到最低。
-            // 手动刷新（RefreshHostsAsync）语义不同，仍走完整清缓存。
-            //
-            // 但**解析结果必须失效**：DoH 正缓存有 10 分钟，若不清，重解析会原样拿回
-            // 同一批刚被阻断的 IP，"恢复"只是把坏 IP 再排一遍，恢复速度永远快不起来。
-            // 这里只清 DNS/DoH 的解析结果（换IP 的来源），不动探测缓存（避免探测风暴）。
+            // DNS 和 DoH 需要重新查询，以便获得新候选。保留 TCP 探测缓存，
+            // 避免恢复时对尚有测速结果的候选集中拨号。
             this.dnsClient.InvalidateCache();
 
             var (domainCount, addressCount) = await this.TestSpeedAsync(hostsOnly: false, cancellationToken);
@@ -563,7 +543,7 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 刷新所有域名的IP（仅使用在线hosts源，不发起DNS查询）
+        /// 手动刷新时从在线 hosts 获取并探测新候选，再与各域名的旧候选合并。
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns>刷新结果</returns>

@@ -45,13 +45,8 @@ namespace FastGithub.Configuration
         public TimeSpan? Timeout { get; init; }
 
         /// <summary>
-        /// 单个候选IP的建连（TCP+TLS）预算。
-        /// <para>
-        /// 跨境链路 RTT 差异极大：github.com 交互请求常在 5s 左右，而
-        /// raw.githubusercontent.com / codeload.github.com 这类承载大文件、git 对象的域名
-        /// 单条 502 就曾耗时 12s+。若所有域名共用一份建连预算，慢域名的新鲜连接会被误杀。
-        /// 这里允许按域名覆盖；未设置时回退到 HttpClientHandler / IPAddressService 的默认值。
-        /// </para>
+        /// 单个候选 IP 的超时上限。出站建连的 TCP 和 TLS 共用候选时间片，
+        /// 还受所有候选的总建连时限约束。后台测速以此值限制单次 TCP 探测。
         /// </summary>
         public TimeSpan? ConnectTimeout { get; init; }
 

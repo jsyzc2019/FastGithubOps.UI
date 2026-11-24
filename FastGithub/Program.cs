@@ -18,6 +18,7 @@ namespace FastGithub
         /// <param name="args"></param>
         public static int Main(string[] args)
         {
+            // CI 直接读取退出码。自检在创建宿主前返回，不启动监听或执行宿主初始化。
             if (args.Any(item => string.Equals(item, "--SelfTest", StringComparison.OrdinalIgnoreCase)))
             {
                 return RunSelfTest();
@@ -44,9 +45,7 @@ namespace FastGithub
         }
 
         /// <summary>
-        /// 应用UI内部通信端口。
-        /// 仅当传入的是合法端口且当前可用时才采用；否则回退到动态分配，
-        /// 保证主程序不会因为一个坏参数而起不来。
+        /// 接受端口范围内且通过启动 TCP 快照预检的 UI 通信端口，否则使用默认选端口逻辑。
         /// </summary>
         /// <param name="args"></param>
         private static void ApplyUiHttpPort(string[] args)
@@ -139,7 +138,7 @@ namespace FastGithub
             var builder = WebApplication.CreateBuilder(options);
             builder.ConfigureHost();
             builder.ConfigureWebHost();
-            builder.ConfigureConfiguration();
+            builder.AddAppSettingsFragments();
             builder.ConfigureServices();
 
             var app = builder.Build();

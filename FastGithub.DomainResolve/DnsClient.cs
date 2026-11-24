@@ -142,8 +142,8 @@ namespace FastGithub.DomainResolve
         /// <summary>
         /// 解析域名
         /// </summary>
-        /// <param name="endPoint">远程结节</param>
-        /// <param name="fastSort">是否使用快速排序</param>
+        /// <param name="endPoint">代理出站连接的目标端点。</param>
+        /// <param name="fastSort">是否对 DNS 查询结果尝试用 TCP 探测调整首选地址。</param>
         /// <param name="cancellationToken"></param>
         /// <param name="hostsOnly">是否仅使用在线hosts源（跳过DNS查询）</param>
         /// <returns></returns>
@@ -151,12 +151,8 @@ namespace FastGithub.DomainResolve
         {
             var hashSet = new HashSet<IPAddress>();
 
-            // 在线hosts源提供的IP优先返回（它们经过源站筛选，质量最可靠）。
-            // 原实现在这里直接 yield break，导致被hosts源覆盖的域名永远只有
-            // 源里那一个候选IP——它一旦被干扰或故障，连接层没有任何备选可退，
-            // "并发赛马"与"健康度排序"全都失效，只剩单点。
-            // 改为继续用DNS结果补充：DNS污染段已由 IpAddressFilter 过滤，
-            // 且所有候选都要过 TCP+TLS 探测才会被真正使用，混入不会引入坏IP。
+            // 按在线 hosts、DoH、本地 dnscrypt 与配置的备用 DNS 收集出站候选，
+            // 各来源互补，重复 IP 只返回一次。hostsOnly 仅从在线 hosts 枚举地址。
             if (this.hostsService.TryGetAddresses(endPoint.Host, out var hostsAddresses) && hostsAddresses.Count > 0)
             {
                 foreach (var address in hostsAddresses)
@@ -178,10 +174,7 @@ namespace FastGithub.DomainResolve
                 yield break;
             }
 
-            // DoH 解析：明文 53 端口 DNS 在部分网络下会被 RST 注入而彻底失效，
-            // 这是此前「拿不到任何新 IP、只剩过期持久化 IP」的根因。
-            // DoH 走 443 且使用 IP 字面量直连，规避该故障，作为候选 IP 的主要补充来源。
-            // 仅正常解析路径使用；手动「仅 hosts 源刷新」语义上属于纯 hosts，跳过 DoH。
+            // DoH 端点用 IP 字面量连接，避免先依赖本机 DNS 解析 DoH 服务名。
             var dohAddresses = await this.dohResolver.ResolveAsync(endPoint.Host, cancellationToken);
             foreach (var address in dohAddresses)
             {
@@ -210,8 +203,7 @@ namespace FastGithub.DomainResolve
                 }
             }
 
-            // 解析兜底：hosts源 + DoH + 明文DNS 全部返回空时，对已知 GitHub 域名回退到内置种子IP，
-            // 保证连接层永远有候选可竞速，避免 "未能解析到任何可用ip" 让域名彻底不可用。
+            // 所有来源都未返回地址时，才为已知域名补充内置种子 IP。
             if (hashSet.Count == 0 && SeedAddresses.TryGetValue(endPoint.Host, out var seeds))
             {
                 foreach (var address in seeds)
@@ -233,14 +225,12 @@ namespace FastGithub.DomainResolve
             var cryptDns = this.dnscryptProxy.LocalEndPoint;
             if (cryptDns != null)
             {
-                // 原实现重复yield两次，但解析结果按 {dns}/{域名} 缓存，
-                // 第二次必然命中同一份缓存，属于无效代码，这里去掉
                 yield return cryptDns;
             }
 
             foreach (var dns in this.fastGithubConfig.FallbackDns)
             {
-                if (await this.IsDnsAvailableAsync(dns, cancellationToken))
+                if (await this.PassesDnsServerPrecheckAsync(dns, cancellationToken))
                 {
                     yield return dns;
                 }
@@ -251,7 +241,7 @@ namespace FastGithub.DomainResolve
         /// 判断某个明文 DNS 是否已被证明「连得上但不响应查询」，据此跳过它。
         /// <para>
         /// 【关键背景】本机网络下明文 53 端口 DNS 是**典型的"假可达"**：
-        /// TCP 握手能成功（<see cref="IsDnsAvailableAsync"/> 因此判定可用），
+        /// TCP 握手能成功（<see cref="PassesDnsServerPrecheckAsync"/> 因此判定可用），
         /// 但发出查询后立刻被 RST（"远程主机强迫关闭了一个现有的连接"）。
         /// 结果是每个域名都要在这条死路上白等 <see cref="resolveTimeout"/>（4s），
         /// A + AAAA 两轮查询各自等满，单域名凭空多出 8s；
@@ -335,12 +325,12 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 获取dns是否可用
+        /// 对标准 DNS 端口先做 TCP 可达性预检，其他端口留待实际查询判断。
         /// </summary>
         /// <param name="dns"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private async ValueTask<bool> IsDnsAvailableAsync(IPEndPoint dns, CancellationToken cancellationToken)
+        private async ValueTask<bool> PassesDnsServerPrecheckAsync(IPEndPoint dns, CancellationToken cancellationToken)
         {
             if (dns.Port != DNS_PORT)
             {
@@ -600,7 +590,7 @@ namespace FastGithub.DomainResolve
 
             if (fastSort == true)
             {
-                addresses = await OrderByConnectAnyAsync(addresses, endPoint.Port, cancellationToken);
+                addresses = await TryPromoteFirstCompletedTcpAddressAsync(addresses, endPoint.Port, cancellationToken);
             }
 
             var timeToLive = addressRecords.Min(item => item.TimeToLive);
@@ -657,13 +647,13 @@ namespace FastGithub.DomainResolve
 
 
         /// <summary>
-        /// 连接速度排序
+        /// 仅当首个完成的 TCP 探测成功时，将该地址提到首位，其他地址保持原序。
         /// </summary>
         /// <param name="addresses"></param>
         /// <param name="port"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private static async Task<IList<IPAddress>> OrderByConnectAnyAsync(IList<IPAddress> addresses, int port, CancellationToken cancellationToken)
+        private static async Task<IList<IPAddress>> TryPromoteFirstCompletedTcpAddressAsync(IList<IPAddress> addresses, int port, CancellationToken cancellationToken)
         {
             if (addresses.Count <= 1)
             {
@@ -674,18 +664,18 @@ namespace FastGithub.DomainResolve
             using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, controlTokenSource.Token);
 
             var connectTasks = addresses.Select(address => ConnectAsync(address, port, linkedTokenSource.Token));
-            var fastestAddress = await await Task.WhenAny(connectTasks);
+            var firstConnectedAddress = await await Task.WhenAny(connectTasks);
             controlTokenSource.Cancel();
 
-            if (fastestAddress == null || addresses.First().Equals(fastestAddress))
+            if (firstConnectedAddress == null || addresses.First().Equals(firstConnectedAddress))
             {
                 return addresses;
             }
 
-            var list = new List<IPAddress> { fastestAddress };
+            var list = new List<IPAddress> { firstConnectedAddress };
             foreach (var address in addresses)
             {
-                if (address.Equals(fastestAddress) == false)
+                if (address.Equals(firstConnectedAddress) == false)
                 {
                     list.Add(address);
                 }

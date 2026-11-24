@@ -41,7 +41,7 @@ namespace FastGithub.PacketIntercept
         }
 
         /// <summary>
-        /// https后台
+        /// 并行运行需要改写回环端口的 TCP 拦截器。
         /// </summary>
         /// <param name="stoppingToken"></param>
         /// <returns></returns>
@@ -86,7 +86,7 @@ namespace FastGithub.PacketIntercept
             }
             catch (Exception ex)
             {
-                // 与 dns 拦截器同理：拦截失败不再拖垮整个进程，降级为正向代理模式存活
+                // 单个端口改写失败只记录降级状态。其他 TCP 拦截器和 DNS 拦截继续运行。
                 PacketInterceptRuntimeState.Tracker.MarkTcpInterceptorDegraded(interceptor.Name, ex.Message);
                 this.logger.LogError(ex, $"tcp拦截器 {interceptor.Name} 异常，透明拦截模式已失效");
                 logHintOnce();
@@ -95,7 +95,7 @@ namespace FastGithub.PacketIntercept
 
         private void LogDegradationHint()
         {
-            // 与 dns 拦截器同理：只有正向代理真的在监听，这个指引才成立
+            // 只有端口通过预检并登记为正向代理时，才提示用户配置系统代理。
             var listenedPort = HttpProxyRuntimeState.ListenedPort;
             if (listenedPort != null)
             {

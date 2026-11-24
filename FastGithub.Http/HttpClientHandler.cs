@@ -33,38 +33,16 @@ namespace FastGithub.Http
         // v2.6.8 的日志记录中，正常 TCP + TLS 建连可接近一秒。
         private static readonly TimeSpan candidateStagger = TimeSpan.FromSeconds(1d);
 
-        // 默认单IP建连预算（TCP+TLS）。跨境链路 RTT 差异极大：github.com 交互请求常在 5s 左右，
-        // 而 raw.githubusercontent.com / codeload.github.com 这类承载大文件、git 对象的域名
-        // 单条 502 就曾耗时 12s+。默认值仅作兜底，具体域名可用 DomainConfig.ConnectTimeout 覆盖
-        // （见 appsettings.github.json）：githubusercontent/codeload 等设为 25s。
         private readonly TimeSpan defaultConnectTimeout = TimeSpan.FromSeconds(10d);
 
-        /// <summary>
-        /// 当前域名的建连（TCP+TLS）预算：优先取按域名配置的 ConnectTimeout，否则用默认值。
-        /// TLS 握手预算与之联动——若该域名被配置了更长的建连预算，握手自然也该放宽，
-        /// 否则"握手慢但服务正常"的IP会被误杀。
-        /// </summary>
-        private TimeSpan ConnectBudget => this.domainConfig.ConnectTimeout ?? this.defaultConnectTimeout;
+        // 单条候选的配置上限，实际时间片还受剩余建连预算约束。
+        private TimeSpan PerCandidateConnectTimeout => this.domainConfig.ConnectTimeout ?? this.defaultConnectTimeout;
 
         // 通常至多尝试 3 个候选。固定池用完这 3 次后，仍允许一次动态回退。
         private const int MAX_TRY_COUNT = 3;
 
-        // 所有候选共享的建连时限。
-        // <para>
-        // 单IP 预算 12s × 3 个候选 = 最坏 36s，再叠加 5xx 重试与响应等待，
-        // 实测出现过单条请求耗时 75s（POST .../rum responded 202 in 75411ms）——
-        // 请求长时间挂起会让浏览器/调用方一起卡住，用户观感就是"卡死"。
-        // 这里给整个"找一个可用 IP"的过程封顶，超时即立刻放弃并走刷新逻辑，
-        // 让失败快速暴露、尽快进入下一轮重试，而不是在一个注定失败的请求上死等。
-        /// </para>
-        // <para>
-        // 【为何从 20s 下调到 10s】原值 20s 仍偏大：本机实测不可路由地址的 TCP SYN
-        // 重传约需 21s，因此单IP 预算（12s）往往先于总预算耗尽，总预算实际只起到
-        // "兜底"作用；而失败请求的总等待 = 总预算 + 后续处理，很容易冲到数十秒。
-        // 结合实测健康 IP 的 TCP+TLS 耗时仅 0.4~1.1s（跨境 RTT 正常时），
-        /// 10s 足以让任一健康候选完成建连，同时把"一个都连不上"的最坏情况
-        // 从最坏 36s 压到 10s 以内——失败要快速暴露，才能尽快进入下一轮恢复。
-        /// </para>
+        // 固定拨号、固定池失败后的动态解析等待及后续拨号共用一个时限。
+        // 无固定地址时，首次收集动态候选发生在计时开始前，仍受调用方取消令牌约束。
         private static readonly TimeSpan totalConnectBudget = TimeSpan.FromSeconds(10d);
 
         // 刷新闸门按域名隔离。
@@ -107,7 +85,7 @@ namespace FastGithub.Http
                 throw new FastGithubException("必须指定请求的URI");
             }
 
-            // 请求上下文信息
+            // 保存原始 HTTPS 意图和 SNI。建连回调自行完成 TLS，再把流交给 HTTP 处理器。
             var isHttps = uri.Scheme == Uri.UriSchemeHttps;
             var tlsSniValue = this.domainConfig.GetTlsSniPattern().WithDomain(uri.Host).WithRandom();
             request.SetRequestContext(new RequestContext(isHttps, tlsSniValue));
@@ -137,35 +115,24 @@ namespace FastGithub.Http
         }
 
         /// <summary>
-        /// 带 5xx 自动重试地发送请求。
-        /// <para>
-        /// GitHub 边缘对 github.com / raw / codeload 等域名会间歇性返回 502/503/504
-        /// （日志中曾出现单条 502 耗时 5s、甚至 12s）。这些响应是上游"成功返回"的 HTTP 报文，
-        /// 对幂等请求（GET/HEAD）重试一次往往即可命中正常节点。
-        /// 仅在 base.SendAsync 拿到 5xx 时重试：连接层超时（AggregateException）走原有自动刷新逻辑，
-        /// 不在此空转；非幂等请求（POST/PUT 等）不重试，避免重复提交。
-        /// </para>
+        /// 对收到 5xx 响应的 GET/HEAD 内部重试一次，继续使用同一个请求级预算。
+        /// 连接失败交给候选连接与刷新流程，退避延时由调用方令牌取消。
         /// </summary>
         private async Task<HttpResponseMessage> SendWithRetryAsync(HttpRequestMessage request, CancellationToken effectiveToken, CancellationToken userToken)
         {
-            // 非幂等请求：直接透传，不重试
+            // 仅允许 GET 和 HEAD 重试。
             if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head)
             {
                 return await base.SendAsync(request, effectiveToken);
             }
 
-            // 只重试 1 次（最多 2 次尝试）：5xx 多为 GitHub 边缘瞬时过载，一次重试通常即可命中；
-            // 重试过多会放大请求量，反而更容易触发对端风控，与"减少阻断"的目标相悖。
-            // 且重试复用同一池化连接（仅在连接已死时才新建），不产生额外握手风暴。
             const int maxAttempts = 2;
             var backoffs = new[] { TimeSpan.FromMilliseconds(800d) };
 
             HttpResponseMessage? response = null;
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                // 重试直接调 base（SocketsHttpHandler），跳过外层 HttpClient 的 UserAgent 校验；
-                // GET 无请求体，可安全复用同一request 对象。重试不新建并行连接、不做竞速，
-                // 由连接池复用既有连接，因此不会放大握手流量。
+                // 重试仍由同一个 SocketsHttpHandler 管理连接池。
                 response = await base.SendAsync(request, effectiveToken);
                 var status = (int)response.StatusCode;
 
@@ -262,7 +229,7 @@ namespace FastGithub.Http
 
             if (fixedAddresses.Length == 0)
             {
-                // 普通域名沿用原有解析和建连顺序。
+                // 无固定地址时，按解析返回的顺序收集动态候选，重复或拉黑地址由准入逻辑处理。
                 await foreach (var address in this.domainResolver.ResolveAsync(endPoint, cancellationToken))
                 {
                     if (AdmitCandidate(address, isFixed: false) is { } candidate)
@@ -383,9 +350,9 @@ namespace FastGithub.Http
                     ConnectionAttempt result;
                     if (index == 0 && stagger && candidates.Count > 1)
                     {
-                        var (firstResult, backupStarted) = await TryStaggeredConnectAsync(
+                        var (staggeredResult, backupStarted) = await TryStaggeredConnectAsync(
                             candidates[0], candidates[1], budget, deadline, candidates.Count - 1);
-                        result = firstResult;
+                        result = staggeredResult;
                         if (backupStarted)
                         {
                             index++;
@@ -412,7 +379,7 @@ namespace FastGithub.Http
                     var candidate = result.Candidate;
                     try
                     {
-                        // HTTPS 完成 TLS 验证后才回写健康度。纯 HTTP 建连保持中性。
+                        // HTTPS 握手通过配置的证书策略后才记录成功。纯 HTTP 的 TCP 成功只返回连接。
                         if (result.Verified)
                         {
                             this.domainResolver.ReportSuccess(endPoint, candidate.Address);
@@ -437,7 +404,7 @@ namespace FastGithub.Http
             TimeSpan GetAttemptBudget(TimeSpan remainingBudget, int remainingCandidates)
             {
                 var slice = remainingBudget / remainingCandidates;
-                return this.ConnectBudget < slice ? this.ConnectBudget : slice;
+                return this.PerCandidateConnectTimeout < slice ? this.PerCandidateConnectTimeout : slice;
             }
 
             async Task<(ConnectionAttempt Result, bool BackupStarted)> TryStaggeredConnectAsync(
@@ -626,9 +593,8 @@ namespace FastGithub.Http
 
             var tlsSniValue = requestContext.TlsSniValue.WithIPAddress(ipEndPoint.Address);
 
-            // TLS 握手预算与建连预算联动：若该域名被配置了更长的 ConnectTimeout（如 githubusercontent 25s），
-            // 握手自然也该放宽，否则"握手慢但服务正常"的IP会被误杀。
-            using var tlsTimeoutSource = new CancellationTokenSource(this.ConnectBudget);
+            // 握手仍受外层候选时间片约束，域名配置只为它提供上限。
+            using var tlsTimeoutSource = new CancellationTokenSource(this.PerCandidateConnectTimeout);
             using var tlsToken = CancellationTokenSource.CreateLinkedTokenSource(tlsTimeoutSource.Token, cancellationToken);
             var sslStream = await AuthenticateTlsAsync(stream, tlsSniValue, ValidateServerCertificate, tlsToken.Token);
             return (sslStream, true);

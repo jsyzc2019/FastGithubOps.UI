@@ -520,27 +520,13 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 使正查询缓存立即失效。
-        /// <para>
-        /// 由「IP 被阻断后的恢复」路径调用：正缓存有 10 分钟，若不失效，
-        /// 失败后触发的重解析会原样拿回同一批刚被阻断的 IP，恢复速度永远快不起来。
-        /// 只在明确的故障恢复时调用，正常轮询期间不动缓存（避免 IP 频繁漂移）。
-        /// </para>
-        /// <para>
-        /// 【v2.6.6 P0-1】**同时清除失败退避**。这是刻意的例外：
-        /// 退避是为了掐断"后台每秒机械重试"，而本方法恰恰是用户/健康度触发的
-        /// **主动恢复**尝试 —— 网络可能刚刚恢复，若此时还因退避返回空，
-        //"恢复"就变成空转，退避反而成了阻碍恢复的元凶。
-        /// 调用方（<c>DomainResolver.RefreshAsync</c>）自身已有 10 秒冷却与 IP 拉黑门槛，
-        /// 不会退化成无限重试，因此这里清空是安全的。
-        /// </para>
+        /// 清除已有结果及失败退避，让主动刷新能重新发起查询。
         /// </summary>
         public void InvalidateCache()
         {
             this.positiveCache.Clear();
+            // 清除在途任务的索引。已经启动的查询仍可完成，也可能再次填充缓存。
             this.inflight.Clear();
-
-            // 主动恢复路径不受失败退避约束（理由见方法注释）
             this.negativeCache.Clear();
         }
 
@@ -549,7 +535,7 @@ namespace FastGithub.DomainResolve
         /// </summary>
         /// <param name="host">域名</param>
         /// <param name="cancellationToken"></param>
-        /// <returns>去重并过滤后的 IP 列表（失败时返回空列表，绝不抛异常）</returns>
+        /// <returns>去重并过滤后的 IP 列表。无解析结果时返回空列表。</returns>
         public async Task<IReadOnlyList<IPAddress>> ResolveAsync(string host, CancellationToken cancellationToken)
         {
             if (this.positiveCache.TryGetValue(host, out var cached) && cached.Expires > DateTime.UtcNow)
@@ -557,17 +543,14 @@ namespace FastGithub.DomainResolve
                 return cached.Addresses;
             }
 
-            // 【v2.6.6 P0-1】失败退避：处于退避期内直接返回空，不发起任何 DoH 请求。
-            // 这才是真正掐断重解析风暴的那一刀 —— 上层（后台每秒测速）照常轮询，
-            // 但网络坏时不会再有流量打向 DoH 端点。
+            // 退避期内直接返回空，避免连续刷新反复请求不可达端点。
             if (this.negativeCache.TryGetValue(host, out var negative) && negative.RetryAfter > DateTime.UtcNow)
             {
                 return Array.Empty<IPAddress>();
             }
 
-            // 【single-flight】同一 host 的并发查询合流为一次。
-            // 注意用 Task.Run 包装成"冷"任务再入字典：若直接用本协程的 Task，
-            // await 尚未完成时字典还没写入，并发者仍会各自发起查询（合流失效）。
+            // 同域名调用者共用字典保留的任务及其创建者的取消令牌。
+            // GetOrAdd 的工厂可能并发执行，因此竞争时可能启动额外查询。
             var task = this.inflight.GetOrAdd(host, _ => Task.Run(
                 async () => await this.ResolveCoreAsync(host, cancellationToken),
                 CancellationToken.None));

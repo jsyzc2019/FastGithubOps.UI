@@ -169,12 +169,7 @@ namespace FastGithub.DomainResolve
                 this.domainAddressCache.Set(domainAddress, default(object), this.domainAddressExpiration);
             }
 
-            // 【v2.6.12 B1】GitHub 官方 meta 段扩充候选池。
-            // DNS 对 github.com 常态只回 1 条 A 记录（v2.6.9 实测），候选池=1 是单点：
-            // 该 IP 一旦被阻断，域名瞬时不可用且无替代。官方 web/api 段已验证覆盖
-            // github.com 真实 IP，从段内采样补充候选，走同一套握手竞速+健康度筛选。
-            // hostsOnly 轮次不扩充（那是"仅 hosts 源"语义，DNS 结果都不参与）；
-            // 采样失败/未取到数据时静默返回空，不影响主链路。
+            // 自动轮次可以从 GitHub 官方 meta 地址段采样补位，统一进入 TCP 探测和健康度排序。
             if (hostsOnly == false)
             {
                 var sampled = this.metaRanges.TrySampleCandidates(
@@ -200,9 +195,7 @@ namespace FastGithub.DomainResolve
                 .Where(item => item.Elapsed < TimeSpan.MaxValue)
                 .ToArray();
 
-            // 探测全部超时（多为"网络慢"而非"IP坏"，见上方 connectTimeout 已放宽到 10s）：
-            // 不立即判死刑。把所有候选交回上层，由 live connect（同样 10s 预算）再试一次，
-            // 否则一个慢网络瞬间就会变成"找不到任何可成功连接的IP"。
+            // 本轮没有 TCP 探测成功时保留候选，交给真实请求继续尝试。
             if (connectable.Length == 0)
             {
                 connectable = addressElapseds;
@@ -215,11 +208,7 @@ namespace FastGithub.DomainResolve
 
             var candidates = healthy.Length > 0 ? healthy : connectable;
 
-            // 【v2.6.9】把候选池大小回填给健康度跟踪器。
-            // 池大小决定"拉黑一个 IP 的代价"：池 ≥2 时拉黑一个只损失 1/2 冗余，
-            // 池 =1 时拉黑等于**整个域名瞬时不可用**（实测 github.com 常态就是 1 个候选，
-            // 因为 GitHub 权威 DNS 对它只返 1 条 A 记录）。
-            // 必须让跟踪器知道这个数字，才能对单 IP 域名用更严的失败阈值与更短的拉黑时长。
+            // 健康度跟踪按候选数选择拉黑策略，单候选池允许更多连续失败。
             this.healthTracker.SetPoolSize(host, candidates.Length);
 
             // 健康度优先于时延：一个"握手快但连不通"的IP毫无价值（dev-sidecar 的 doRank 思路）
@@ -232,8 +221,7 @@ namespace FastGithub.DomainResolve
 
 
         /// <summary>
-        /// 取当前域名生效的探测预算：优先按域名配置的 ConnectTimeout，否则用默认值。
-        /// 与 HttpClientHandler 的建连预算保持一致，避免探测把"慢但可用"的IP判死。
+        /// 后台单次 TCP 探测的预算，优先使用域名设置，回退到探测默认值。
         /// </summary>
         private TimeSpan GetConnectBudget(string host)
         {
@@ -243,31 +231,15 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 获取IP节点的时延（纯 TCP 握手探测）
-        /// <para>
-        /// 【为何这里只做 TCP 握手，不做 TLS 握手】
-        /// 早期版本在探测阶段也完成一次真实 TLS 握手，想借此淘汰"TCP 通但 TLS 被阻断"的IP。
-        /// 但本方法是**后台每秒轮询**的高频路径（见 DomainResolveHostedService.testPeriodTimeSpan），
-        /// 每个候选IP 每次探测都会惊扰出一个完整 TLS 会话，随后立刻 Dispose。
-        /// 几十个候选 IP 并发如此，在GitHub 边缘节点看来与端口扫描/攻击流量高度相似，
-        /// 是「日志正常但反复被阻断」的直接成因之一——恰好违背了探测本想达到的目的。
-        /// <para>
-        /// TLS 层可用性交由真实请求路径判定：HttpClientHandler.ConnectAsync 在建连时本就做
-        /// 完整 TLS 握手，且只在该IP真正被选中时才发生；配合 IpHealthTracker 的成败反馈，
-        /// "握手快但用不了"的IP 会在少数几次真实请求后自然降权，无需在后台重复试探。
-        /// 后台探测只负责给出轻量的相对时延，TCP 三次握手的开销与风控特征都远低于 TLS。
-        /// </para>
+        /// 复用未过期的探测耗时，或建立 TCP 连接并计时。TLS 由真实 HTTPS 请求阶段处理。
         /// </summary>
-        /// </summary> 
         /// <param name="endPoint"></param>
         /// <param name="host">域名</param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
         private async Task<AddressElapsed> GetAddressElapsedAsync(IPEndPoint endPoint, string host, CancellationToken cancellationToken)
         {
-            // 已知被拉黑的 IP 直接跳过探测：否则每轮测速仍会对它发起一次 TCP(/TLS) 握手，
-            // 对已确认不可用的目标持续产生无效连接，既浪费又增加被对端风控注意的概率。
-            // 全部候选都被拉黑时，上层仍会回退到"强制试一轮"，恢复路径不受影响。
+            // 后台跳过已拉黑的地址。全池都被过滤时，在线建连仍可作兜底尝试。
             if (this.healthTracker.IsBlacklisted(host, endPoint.Address))
             {
                 return new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);

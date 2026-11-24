@@ -105,9 +105,7 @@ namespace FastGithub.PacketIntercept
                 // 否则用户按降级提示配置 127.0.0.1:{HttpProxyPort} 系统代理后，GitHub 域名仍会被跳过代理。
                 await this.RestoreConflictsOnceAsync(CancellationToken.None);
 
-                // 仅在正向代理真的监听成功时才给出该指引；
-                // 若端口被占用，ListenHttpProxy 会直接返回且不注册任何端点，
-                // 此时提示该端口等于把用户导向一个空端口。
+                // 仅提示通过端口预检并加入 Kestrel 监听配置的端口。
                 var listenedPort = HttpProxyRuntimeState.ListenedPort;
                 if (listenedPort != null)
                 {

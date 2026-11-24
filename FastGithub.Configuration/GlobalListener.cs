@@ -83,7 +83,7 @@ namespace FastGithub.Configuration
         }
 
         /// <summary>
-        /// 是可以监听TCP
+        /// 判断端口是否未出现在初始化时采集的 TCP 监听快照中。
         /// </summary>
         /// <param name="port"></param>
         /// <returns></returns>
@@ -93,7 +93,7 @@ namespace FastGithub.Configuration
         }
 
         /// <summary>
-        /// 是可以监听UDP
+        /// 判断端口是否未出现在初始化时采集的 UDP 监听快照中。
         /// </summary>
         /// <param name="port"></param>
         /// <returns></returns>
@@ -103,7 +103,7 @@ namespace FastGithub.Configuration
         }
 
         /// <summary>
-        /// 是可以监听TCP和Udp
+        /// 判断端口是否同时通过 TCP 和 UDP 启动快照预检。
         /// </summary>
         /// <param name="port"></param>
         /// <returns></returns>
@@ -113,7 +113,7 @@ namespace FastGithub.Configuration
         }
 
         /// <summary>
-        /// 获取可用的随机Tcp端口
+        /// 从起始端口递增查找，返回首个通过 TCP 预检的端口。
         /// </summary>
         /// <param name="minPort"></param> 
         /// <returns></returns>
@@ -123,7 +123,7 @@ namespace FastGithub.Configuration
         }
 
         /// <summary>
-        /// 获取可用的随机Udp端口
+        /// 从起始端口递增查找，返回首个通过 UDP 预检的端口。
         /// </summary>
         /// <param name="minPort"></param> 
         /// <returns></returns>
@@ -133,7 +133,7 @@ namespace FastGithub.Configuration
         }
 
         /// <summary>
-        /// 获取可用的随机端口
+        /// 从起始端口递增查找，返回首个通过 TCP 和 UDP 预检的端口。
         /// </summary>
         /// <param name="minPort"></param> 
         /// <returns></returns>

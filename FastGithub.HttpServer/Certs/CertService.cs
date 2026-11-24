@@ -51,7 +51,7 @@ namespace FastGithub.HttpServer.Certs
         }
 
         /// <summary>
-        /// 生成CA证书
+        /// 保留已有的本地 CA 证书与私钥。缺少任一文件时成对重新生成。
         /// </summary> 
         public bool CreateCaCertIfNotExists()
         {
@@ -119,9 +119,9 @@ namespace FastGithub.HttpServer.Certs
         }
 
         /// <summary>
-        /// 获取颁发给指定域名的证书
+        /// 根据 TLS 握手中的服务器名获取缓存证书，缺失时由本地 CA 签发。
         /// </summary>
-        /// <param name="domain"></param> 
+        /// <param name="domain">客户端发送的服务器名，允许为空。</param>
         /// <returns></returns>
         public X509Certificate2 GetOrCreateServerCert(string? domain)
         {
@@ -156,7 +156,6 @@ namespace FastGithub.HttpServer.Certs
         /// <summary>
         /// 获取域名
         /// </summary>
-        /// <param name="domain"></param>
         /// <returns></returns>
         private static IEnumerable<string> GetExtraDomains()
         {

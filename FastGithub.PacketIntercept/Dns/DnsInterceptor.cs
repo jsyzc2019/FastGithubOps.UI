@@ -117,7 +117,8 @@ namespace FastGithub.PacketIntercept.Dns
                 return;
             }
 
-            // dns响应数据
+            // 匹配的 A/AAAA 查询改写为回环应答，将客户端引到本地代理。
+            // 出站 IP 由代理另外解析。提前返回时，接收循环继续转发原数据包。
             var response = Response.FromRequest(request);
             var loopback = question.Type == RecordType.A ? IPAddress.Loopback : IPAddress.IPv6Loopback;
             var record = new IPAddressResourceRecord(domain, loopback, this.ttl);

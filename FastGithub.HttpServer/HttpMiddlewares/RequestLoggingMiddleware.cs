@@ -103,7 +103,7 @@ namespace FastGithub.HttpServer.HttpMiddlewares
         }
 
         /// <summary>
-        /// 是否有内部异常异常
+        /// 逐层检查内部异常是否包含指定类型。
         /// </summary>
         /// <typeparam name="TInnerException"></typeparam>
         /// <param name="exception"></param>

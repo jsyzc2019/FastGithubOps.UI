@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 namespace FastGithub.PacketIntercept.Dns
 {
     /// <summary>
-    /// 代理冲突解决者
+    /// 维护透明拦截使用的系统代理例外列表，让匹配域名走本地 DNS 路径。
     /// </summary>
     [SupportedOSPlatform("windows")]
     sealed class ProxyConflictSolver : IDnsConflictSolver
@@ -53,26 +53,26 @@ namespace FastGithub.PacketIntercept.Dns
         /// <returns></returns>
         public Task SolveAsync(CancellationToken cancellationToken)
         {
-            this.SetToProxyOvride();
+            this.AddDomainsToProxyOverride();
             this.CheckProxyConflict();
             return Task.CompletedTask;
         }
 
         /// <summary>
-        /// 恢复冲突
+        /// 移除当前加速域名的代理例外，使其重新遵循系统代理设置。
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
         public Task RestoreAsync(CancellationToken cancellationToken)
         {
-            this.RemoveFromProxyOvride();
+            this.RemoveDomainsFromProxyOverride();
             return Task.CompletedTask;
         }
 
         /// <summary>
-        /// 添加到ProxyOvride
+        /// 追加加速域名并保留现有代理例外。
         /// </summary>
-        private void SetToProxyOvride()
+        private void AddDomainsToProxyOverride()
         {
             using var settings = Registry.CurrentUser.OpenSubKey(INTERNET_SETTINGS, writable: true);
             if (settings == null)
@@ -81,17 +81,17 @@ namespace FastGithub.PacketIntercept.Dns
             }
 
             var items = this.options.Value.DomainConfigs.Keys.ToHashSet();
-            foreach (var item in GetProxyOvride(settings))
+            foreach (var item in ReadProxyOverride(settings))
             {
                 items.Add(item);
             }
-            SetProxyOvride(settings, items);
+            WriteProxyOverride(settings, items);
         }
 
         /// <summary>
-        /// 从ProxyOvride移除
+        /// 从系统代理例外中移除当前配置的加速域名。
         /// </summary>
-        private void RemoveFromProxyOvride()
+        private void RemoveDomainsFromProxyOverride()
         {
             using var settings = Registry.CurrentUser.OpenSubKey(INTERNET_SETTINGS, writable: true);
             if (settings == null)
@@ -99,9 +99,9 @@ namespace FastGithub.PacketIntercept.Dns
                 return;
             }
 
-            var proxyOvride = GetProxyOvride(settings);
-            var items = proxyOvride.Except(this.options.Value.DomainConfigs.Keys);
-            SetProxyOvride(settings, items);
+            var proxyOverride = ReadProxyOverride(settings);
+            var items = proxyOverride.Except(this.options.Value.DomainConfigs.Keys);
+            WriteProxyOverride(settings, items);
         }
 
         /// <summary>
@@ -131,7 +131,7 @@ namespace FastGithub.PacketIntercept.Dns
         /// </summary>
         /// <param name="registryKey"></param>
         /// <returns></returns>
-        private static string[] GetProxyOvride(RegistryKey registryKey)
+        private static string[] ReadProxyOverride(RegistryKey registryKey)
         {
             var value = registryKey.GetValue(PROXYOVERRIDE_KEY, null)?.ToString();
             if (value == null)
@@ -150,7 +150,7 @@ namespace FastGithub.PacketIntercept.Dns
         /// </summary>
         /// <param name="registryKey"></param>
         /// <param name="items"></param>
-        private static void SetProxyOvride(RegistryKey registryKey, IEnumerable<string> items)
+        private static void WriteProxyOverride(RegistryKey registryKey, IEnumerable<string> items)
         {
             var value = string.Join(PROXYOVERRIDE_SEPARATOR, items);
             registryKey.SetValue(PROXYOVERRIDE_KEY, value, RegistryValueKind.String);

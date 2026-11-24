@@ -253,7 +253,8 @@ namespace FastGithub.Diagnostics
                 return selected;
             }
 
-            // 保留已通过的社区候选顺序。社区全部失败时仍测完整内置池。
+            // 社区候选优先保留。社区有合格地址但未填满时，内置池只在 30 秒内补位，填满即停。
+            // 社区全失败时，遍历与已测地址去重后的内置池。
             using var supplementBudget = selected.Length > 0
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
                 : null;

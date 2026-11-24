@@ -8,8 +8,7 @@ namespace FastGithub.Configuration
     public static class HttpProxyRuntimeState
     {
         /// <summary>
-        /// http代理实际监听的端口；为 null 表示未成功监听（端口被占用或未启动）。
-        /// 降级提示必须据此判断，否则会给出一个指向空端口的错误指引。
+        /// 通过端口预检并加入 Kestrel 监听配置的回环正向代理端口。未注册时为空。
         /// </summary>
         public static int? ListenedPort { get; set; }
     }

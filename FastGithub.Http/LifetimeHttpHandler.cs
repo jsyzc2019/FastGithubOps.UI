@@ -7,27 +7,27 @@ using System.Threading;
 namespace FastGithub.Http
 {
     /// <summary>
-    /// 表示自主管理生命周期的的HttpMessageHandler
+    /// 到期后通知工厂替换缓存中的实例，已有客户端仍可继续使用。
     /// </summary>
     sealed class LifetimeHttpHandler : DelegatingHandler
     {
         private readonly Timer timer;
 
-        public LifeTimeKey LifeTimeKey { get; }
+        public HttpHandlerCacheKey CacheKey { get; }
 
         /// <summary>
         /// 具有生命周期的HttpHandler
         /// </summary>
         /// <param name="domainResolver"></param>
-        /// <param name="lifeTimeKey"></param>
-        /// <param name="lifeTime"></param>
+        /// <param name="cacheKey"></param>
+        /// <param name="lifetime"></param>
         /// <param name="deactivateAction"></param>
-        public LifetimeHttpHandler(IDomainResolver domainResolver, LifeTimeKey lifeTimeKey, TimeSpan lifeTime,
+        public LifetimeHttpHandler(IDomainResolver domainResolver, HttpHandlerCacheKey cacheKey, TimeSpan lifetime,
             Action<LifetimeHttpHandler> deactivateAction, ILogger<HttpClientHandler> logger, GitHubConnectionStatus gitHubConnectionStatus)
         {
-            this.LifeTimeKey = lifeTimeKey;
-            this.InnerHandler = new HttpClientHandler(lifeTimeKey.DomainConfig, domainResolver, logger, gitHubConnectionStatus);
-            this.timer = new Timer(this.OnTimerCallback, deactivateAction, lifeTime, Timeout.InfiniteTimeSpan);
+            this.CacheKey = cacheKey;
+            this.InnerHandler = new HttpClientHandler(cacheKey.DomainConfig, domainResolver, logger, gitHubConnectionStatus);
+            this.timer = new Timer(this.OnTimerCallback, deactivateAction, lifetime, Timeout.InfiniteTimeSpan);
         }
 
         /// <summary>
@@ -41,7 +41,7 @@ namespace FastGithub.Http
         }
 
         /// <summary>
-        /// 这里不释放资源
+        /// 内层处理器由清理器在此包装实例不再被引用后释放。
         /// </summary>
         /// <param name="disposing"></param>
         protected override void Dispose(bool disposing)

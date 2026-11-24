@@ -3,9 +3,9 @@
 namespace FastGithub.Http
 {
     /// <summary>
-    /// 生命周期的Key
+    /// HTTP 处理器缓存键，由请求域名和域名配置组成。
     /// </summary>
-    record LifeTimeKey
+    record HttpHandlerCacheKey
     {
         /// <summary>
         /// 域名
@@ -18,11 +18,11 @@ namespace FastGithub.Http
         public DomainConfig DomainConfig { get; }
 
         /// <summary>
-        /// 生命周期的Key
+        /// 创建处理器缓存键。
         /// </summary>
         /// <param name="domain"></param>
         /// <param name="domainConfig"></param>
-        public LifeTimeKey(string domain, DomainConfig domainConfig)
+        public HttpHandlerCacheKey(string domain, DomainConfig domainConfig)
         {
             this.Domain = domain;
             this.DomainConfig = domainConfig;

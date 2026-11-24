@@ -20,7 +20,8 @@ namespace FastGithub.Http
 
         /// <summary>
         /// 返回从开始建连到完整读取 info/refs 的平均响应速率（字节/秒）。
-        /// 响应不符合 Git 智能 HTTP 时返回空值。
+        /// 评分要求 HTTP 200、Git advertisement 媒体类型及完整的非空响应体。
+        /// 用于比较候选的 info/refs 响应速度，范围止于引用通告。
         /// </summary>
         public static async Task<double?> MeasureAsync(IPAddress address, DomainConfig config, CancellationToken cancellationToken)
         {

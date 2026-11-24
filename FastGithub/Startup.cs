@@ -58,11 +58,7 @@ namespace FastGithub
         /// <param name="builder"></param>
         public static void ConfigureWebHost(this WebApplicationBuilder builder)
         {
-            // 【v2.6.4 修复】原为 TimeSpan.FromSeconds(1d)（1 天），实际后果是：
-            // 停机时 Host 会为每个正在处理中的请求最多等 1 天才放弃，
-            // 于是"关闭应用"后主进程可能长时间不退出、端口不释放、WinDivert 持续拦截。
-            // 用户观感是"关了还在生效，重开又报端口占用"。
-            // 取 5 秒：足够让在途请求正常收尾，又保证停机是确定性的。
+            // 宿主停机使用 5 秒取消预算，避免长请求长期拖延退出。
             builder.WebHost.UseShutdownTimeout(TimeSpan.FromSeconds(5d));
             builder.WebHost.UseKestrel(kestrel =>
             {
@@ -74,9 +70,7 @@ namespace FastGithub
                     kestrel.ListenSshReverseProxy();
                     kestrel.ListenGitReverseProxy();
 
-                    // 借鉴 dev-sidecar 的系统代理模式：Windows 上额外监听一个正向 http 代理。
-                    // 透明拦截依赖 WinDivert，一旦驱动被杀软拦截/未以管理员运行/与其它 WinDivert 程序冲突，
-                    // 原来的实现会直接退出，用户完全没有退路；这里保留一条可用通道。
+                    // 额外注册回环正向代理，为 WinDivert 拦截失败时的手动代理配置提供入口。
                     kestrel.ListenHttpProxy(throwOnPortOccupied: false);
                 }
                 else
@@ -89,10 +83,10 @@ namespace FastGithub
 
 
         /// <summary>
-        /// 配置配置
+        /// 加载 appsettings 目录中的配置片段，并启用文件变更重载。
         /// </summary>
         /// <param name="builder"></param>
-        public static void ConfigureConfiguration(this WebApplicationBuilder builder)
+        public static void AddAppSettingsFragments(this WebApplicationBuilder builder)
         {
             const string APPSETTINGS = "appsettings";
             if (Directory.Exists(APPSETTINGS) == true)
@@ -154,14 +148,8 @@ namespace FastGithub
                 return context.Response.WriteAsync(json);
             });
 
-            // 触发IP刷新：优先使用在线hosts源并重新测速，返回真实刷新结果。
-            // 【v2.6.11】刷新不再绑定请求生命周期（context.RequestAborted）。
-            // 【v2.6.13 B1，借鉴上游 v2.4.1】进一步改为**软超时**：
-            // 原实现把 45s CTS 直接传给刷新任务，预算一耗尽就抛
-            // OperationCanceledException -> HTTP 500（UI 提示"IP更新失败"），
-            // 而此时刷新其实已完成大半、只是被取消。现在预算耗尽立即返回
-            // { timedOut: true, ... }，剩余域名在后台继续跑完，不取消、不报错。
-            // UI 侧（MainWindow.RefreshIpAsync）超时 60s，能稳定拿到响应。
+            // 45 秒只限制 HTTP 等待时间。刷新独立于请求的取消令牌，超时后继续运行，
+            // 让托盘能在自身的 60 秒超时前收到“仍在刷新”的响应。
             app.MapGet("/refresh-ip", async context =>
             {
                 var resolver = context.RequestServices.GetRequiredService<IDomainResolver>();
@@ -225,19 +213,8 @@ namespace FastGithub
                 await context.Response.WriteAsync(picker.DescribeStatus(latest), context.RequestAborted);
             });
 
-            // 【v2.6.4 新增】UI 退出时显式通知主程序停机。
-            // <para>
-            // 原来 UI 关闭只 Dispose 自己的托盘图标，主程序完全不知情：
-            // 它只能靠 <c>WaitForParentProcessExitAsync</c> 轮询父进程来察觉，
-            // 而 UI 被任务管理器强杀、或 UI 自身异常崩溃时这条链路并不可靠，
-            // 结果是主程序变成孤儿进程——**WinDivert 仍在拦截网络流量**，
-            // 用户以为已经关掉，实际上 GitHub 访问路径仍被接管，且端口不释放、
-            // 下次启动直接报端口占用。
-            // </para>
-            // <para>
-            // 只监听在 localhost 的 UI 内部端口上（<c>ListenLocalhost</c>），
-            // 不对外暴露；先回响应再异步停机，避免 UI 的请求被自己的停机动作卡住。
-            // </para>
+            // 托盘通过回环 UI 端口请求停机。端点位于共享 HTTP 管道，
+            // 写入响应后再延迟触发停机，让客户端有时间收到通知。
             app.MapGet("/shutdown", async context =>
             {
                 var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Shutdown");

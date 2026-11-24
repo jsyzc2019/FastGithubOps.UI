@@ -38,7 +38,7 @@ namespace FastGithub.HttpServer.HttpMiddlewares
         /// 处理请求
         /// </summary>
         /// <param name="context"></param>
-        /// <param name="next"?
+        /// <param name="next">未由反向代理处理时调用的后续中间件。</param>
         /// <returns></returns>
         public async Task InvokeAsync(HttpContext context, RequestDelegate next)
         {

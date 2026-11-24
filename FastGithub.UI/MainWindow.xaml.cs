@@ -476,7 +476,7 @@ namespace FastGithub.UI
         }
 
         /// <summary>
-        /// 通知主程序主动停机（新增的 /shutdown 端点，仅监听在 localhost 内部端口）
+        /// 通过回环 UI 端口通知主程序停机。
         /// </summary>
         /// <returns>通知是否成功送达</returns>
         private async Task<bool> NotifyShutdownAsync()
