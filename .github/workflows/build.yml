@@ -44,8 +44,8 @@ jobs:
     - name: Build
       run: dotnet build FastGithub.sln --no-restore --configuration Release
 
-    # 说明：本解决方案不含 xunit/nunit 测试工程，`dotnet test` 会因找不到测试而失败。
-    # 逻辑正确性由 --SelfTest 内置自检承担（13+ 条健康度/熔断断言），见下方冒烟步骤。
+    - name: Run self tests
+      run: dotnet FastGithub/bin/Release/net10.0/win-x64/fastgithub.dll --SelfTest
 
   publish-win-x64:
     runs-on: windows-latest
@@ -89,13 +89,6 @@ jobs:
         dotnet publish FastGithub.UI/FastGithub.UI.csproj `
           -c Release `
           -o ./publish/win-x64
-
-    # 冒烟自检：--SelfTest 跑健康度跟踪/DoH熔断等 13+ 条纯逻辑断言，
-    # 不需要管理员权限与真实网络。首次接入先 continue-on-error，
-    # 观察几轮稳定后再改为阻塞步骤。
-    - name: Self test (smoke)
-      continue-on-error: true
-      run: dotnet publish/win-x64/fastgithub.dll --SelfTest
 
     - name: Verify published files
       # 发布后立刻校验关键文件齐全，避免再次产出缺文件的包
