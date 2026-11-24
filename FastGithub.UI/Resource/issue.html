@@ -62,15 +62,9 @@
             <p><small>SSL certificate problem: unable to get local issuer certificate</small> </p>
         </blockquote>
 
-        <h4>解决办法</h4>
-        <p>
-            <span class="badge">1</span>
-            <span>管理员身份运行：</span><code>cmd</code>
-        </p>
-        <p>
-            <span class="badge">2</span>
-            <span>在cmd输入：</span><code>git config --global http.sslverify false</code>
-        </p>
+        <h4>为本次 GitHub 操作指定本机 CA</h4>
+        <p>启用 FastGithub 加速后，将示例中的证书路径替换为安装目录下 <code>cacert/fastgithub.cer</code> 的实际路径。若当前会话设置了 GIT_SSL_NO_VERIFY 或 GIT_SSL_CAINFO，请先清除旧的覆盖值。</p>
+        <p><code>git -c http.https://github.com/.sslBackend=openssl -c "http.https://github.com/.sslCAInfo=C:/FastGithub/cacert/fastgithub.cer" -c http.https://github.com/.sslVerify=true ls-remote https://github.com/git/git.git HEAD</code></p>
     </div>
 
     <script type="text/javascript">

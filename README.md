@@ -89,6 +89,19 @@ dotnet build FastGithub.UI/FastGithub.UI.csproj -c Release -m:1 -nr:false
   **以启动日志中打印的实际端口为准**；托盘 UI 会自动使用正确端口。
 - **证书**。首次启动在 `cacert/` 生成自签 CA 并尝试装入「受信任的根证书颁发机构」。系统证书安装失败后，会尝试当前用户的证书存储。
 
+### Git HTTPS 证书校验
+
+FastGithub 启动时保留现有 Git 配置。启用 FastGithub 加速后，可用本机 CA 的公开证书验证 GitHub HTTPS。以下 PowerShell 示例在 FastGithub 安装目录运行，参数只作用于本次访问 `https://github.com/` 的 Git 命令。将 `ls-remote` 替换为实际操作可用于克隆、拉取和推送。
+
+```powershell
+$fastGithubCa = (Resolve-Path .\cacert\fastgithub.cer).Path
+git -c http.https://github.com/.sslBackend=openssl -c "http.https://github.com/.sslCAInfo=$fastGithubCa" -c http.https://github.com/.sslVerify=true ls-remote https://github.com/git/git.git HEAD
+```
+
+环境变量 `GIT_SSL_NO_VERIFY` 和 `GIT_SSL_CAINFO` 优先于这些命令参数。若当前会话设置了旧的覆盖值，请先清除该覆盖。
+
+从旧版升级时，可用 `git config --global --show-origin --get-all http.sslVerify` 查看各值及其来源。执行 `git config --global --unset-all http.sslVerify '^false$'` 会清除 Git 全局文件中的全部匹配值，需先确认这些值均由旧版写入。 [Git HTTPS 配置参考](https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpsslBackend)
+
 ### Windows 登录自启
 
 1. 以管理员身份将完整程序包解压到受保护的本地目录，例如 `C:\Program Files\FastGithubOps.UI`。普通用户可写的目录无法用于管理员自启。
