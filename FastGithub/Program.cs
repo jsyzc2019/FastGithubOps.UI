@@ -86,6 +86,7 @@ namespace FastGithub
             failed += CandidatePolicySelfTest.Run();
             failed += HttpCandidateSelfTest.Run();
             failed += GitHubIpConfigSelfTest.Run();
+            failed += DomainConfigReloadSelfTest.Run();
             failed += TlsPolicySelfTest.Run();
 
             // 【v2.6.14】候选IP 持久化（往返/旧格式/坏文件）、DoH 失败去抖、遥测超时策略

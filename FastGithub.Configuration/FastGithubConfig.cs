@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Net;
+using System.Threading;
 
 namespace FastGithub.Configuration
 {
@@ -12,8 +13,7 @@ namespace FastGithub.Configuration
     /// </summary>
     public class FastGithubConfig
     {
-        private SortedDictionary<DomainPattern, DomainConfig> domainConfigs;
-        private ConcurrentDictionary<string, DomainConfig?> domainConfigCache;
+        private DomainConfigSnapshot domainConfigSnapshot;
 
         /// <summary>
         /// http代理端口
@@ -29,15 +29,13 @@ namespace FastGithub.Configuration
         /// FastGithub配置
         /// </summary>
         /// <param name="options"></param>
-        /// <param name="logger"></param>
         public FastGithubConfig(IOptionsMonitor<FastGithubOptions> options)
         {
             var opt = options.CurrentValue;
 
             this.HttpProxyPort = opt.HttpProxyPort;
             this.FallbackDns = opt.FallbackDns;
-            this.domainConfigs = ConvertDomainConfigs(opt.DomainConfigs);
-            this.domainConfigCache = new ConcurrentDictionary<string, DomainConfig?>();
+            this.domainConfigSnapshot = new DomainConfigSnapshot(opt.DomainConfigs);
 
             options.OnChange(opt => this.Update(opt));
         }
@@ -50,23 +48,14 @@ namespace FastGithub.Configuration
         {
             this.HttpProxyPort = options.HttpProxyPort;
             this.FallbackDns = options.FallbackDns;
-            this.domainConfigs = ConvertDomainConfigs(options.DomainConfigs);
-            this.domainConfigCache = new ConcurrentDictionary<string, DomainConfig?>();
+
+            // 规则表及其命中和未命中缓存一起发布。已经开始的查找可以继续使用旧快照。
+            Volatile.Write(ref this.domainConfigSnapshot, new DomainConfigSnapshot(options.DomainConfigs));
         }
 
-        /// <summary>
-        /// 配置转换
-        /// </summary>
-        /// <param name="domainConfigs"></param>
-        /// <returns></returns>
-        private static SortedDictionary<DomainPattern, DomainConfig> ConvertDomainConfigs(Dictionary<string, DomainConfig> domainConfigs)
+        internal DomainConfigSnapshot CaptureDomainConfigSnapshot()
         {
-            var result = new SortedDictionary<DomainPattern, DomainConfig>();
-            foreach (var kv in domainConfigs)
-            {
-                result.Add(new DomainPattern(kv.Key), kv.Value);
-            }
-            return result;
+            return Volatile.Read(ref this.domainConfigSnapshot);
         }
 
         /// <summary>
@@ -87,14 +76,9 @@ namespace FastGithub.Configuration
         /// <returns></returns>
         public bool TryGetDomainConfig(string domain, [MaybeNullWhen(false)] out DomainConfig value)
         {
-            value = this.domainConfigCache.GetOrAdd(domain, GetDomainConfig);
+            var snapshot = this.CaptureDomainConfigSnapshot();
+            value = snapshot.Resolve(domain);
             return value != null;
-
-            DomainConfig? GetDomainConfig(string domain)
-            {
-                var key = this.domainConfigs.Keys.FirstOrDefault(item => item.IsMatch(domain));
-                return key == null ? null : this.domainConfigs[key];
-            }
         }
 
         /// <summary>
@@ -103,7 +87,44 @@ namespace FastGithub.Configuration
         /// <returns></returns>
         public DomainPattern[] GetDomainPatterns()
         {
-            return this.domainConfigs.Keys.ToArray();
+            return this.CaptureDomainConfigSnapshot().GetDomainPatterns();
+        }
+
+        internal sealed class DomainConfigSnapshot
+        {
+            private readonly SortedDictionary<DomainPattern, DomainConfig> rules = new();
+            private readonly ConcurrentDictionary<string, DomainConfig?> cache = new();
+
+            internal DomainConfigSnapshot(Dictionary<string, DomainConfig> configs)
+            {
+                foreach (var (pattern, config) in configs)
+                {
+                    this.rules.Add(new DomainPattern(pattern), config);
+                }
+            }
+
+            internal DomainConfig? Resolve(string domain)
+            {
+                return this.cache.GetOrAdd(domain, static (name, snapshot) => snapshot.MatchRule(name)?.Value, this);
+            }
+
+            internal KeyValuePair<DomainPattern, DomainConfig>? MatchRule(string domain)
+            {
+                foreach (var rule in this.rules)
+                {
+                    if (rule.Key.IsMatch(domain))
+                    {
+                        return rule;
+                    }
+                }
+
+                return null;
+            }
+
+            internal DomainPattern[] GetDomainPatterns()
+            {
+                return this.rules.Keys.ToArray();
+            }
         }
     }
 }
