@@ -98,7 +98,6 @@ namespace FastGithub.Http
             // 请求上下文信息
             var isHttps = uri.Scheme == Uri.UriSchemeHttps;
             var tlsSniValue = this.domainConfig.GetTlsSniPattern().WithDomain(uri.Host).WithRandom();
-            request.SetRequestContext(new RequestContext(isHttps, tlsSniValue));
 
             // 设置请求头host，修改协议为http（仅做一次；重试时复用同一已转换的请求）
             request.Headers.Host = uri.Host;
@@ -134,7 +133,11 @@ namespace FastGithub.Http
                 effectiveToken = linkedTokenSource.Token;
             }
 
-            return await this.SendWithRetryAsync(request, effectiveToken, cancellationToken);
+            // 【v2.6.15 P0-1】请求上下文携带整体预算令牌：ConnectCallback 内部的候选解析
+            // （DoH/明文 DNS）与建连都要受同一截止时间约束，否则解析阶段会成为预算盲区。
+            request.SetRequestContext(new RequestContext(isHttps, tlsSniValue, effectiveToken));
+
+            return await this.SendWithRetryAsync(request, effectiveToken);
         }
 
         /// <summary>
@@ -147,7 +150,7 @@ namespace FastGithub.Http
         /// 不在此空转；非幂等请求（POST/PUT 等）不重试，避免重复提交。
         /// </para>
         /// </summary>
-        private async Task<HttpResponseMessage> SendWithRetryAsync(HttpRequestMessage request, CancellationToken effectiveToken, CancellationToken userToken)
+        private async Task<HttpResponseMessage> SendWithRetryAsync(HttpRequestMessage request, CancellationToken effectiveToken)
         {
             // 非幂等请求：直接透传，不重试
             if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head)
@@ -180,7 +183,8 @@ namespace FastGithub.Http
                 response.Dispose();
                 if (attempt - 1 < backoffs.Length)
                 {
-                    await Task.Delay(backoffs[attempt - 1], userToken);
+                    // 退避也受请求整体预算约束：预算已过直接抛出取消，而不是再白等 800ms
+                    await Task.Delay(backoffs[attempt - 1], effectiveToken);
                 }
             }
             return response!;
@@ -235,9 +239,17 @@ namespace FastGithub.Http
             var candidates = new List<IPEndPoint>();
             var blacklisted = new List<IPEndPoint>();
 
-            await foreach (var ipEndPoint in this.GetIPEndPointsAsync(context.DnsEndPoint, cancellationToken))
+            // 【v2.6.15 P0-1】把请求整体预算令牌链接进建连链路。
+            // 原先这里只链接了 SocketsHttpHandler 传入的 cancellationToken（建连阶段令牌），
+            // 与外层 SendAsync 建立的请求预算是两条互不相通的链路：
+            //   * 候选解析（GetIPEndPointsAsync → DoH/明文 DNS）用 requestAborted 约束；
+            //   * 每个 IP 的 TCP+TLS 尝试用 requestAborted + 切片预算 + 总预算三者约束。
+            // 实测 github.com 配置 Timeout=25s，失败请求却跑到 34.5~35.6s，
+            // 即 25s 预算在解析阶段空转、到期后建连阶段又独立花了 10s —— 这里把它堵上。
+            var requestAborted = context.InitialRequestMessage.GetRequestContext().RequestAborted;
+            await foreach (var ipEndPoint in this.GetIPEndPointsAsync(context.DnsEndPoint, requestAborted))
             {
-                // 已被判定为不可用的IP不再浪费一次连接超时等待
+                requestAborted.ThrowIfCancellationRequested();
                 if (this.domainResolver.IsBlacklisted(context.DnsEndPoint, ipEndPoint.Address))
                 {
                     blacklisted.Add(ipEndPoint);
@@ -246,6 +258,10 @@ namespace FastGithub.Http
                 }
                 candidates.Add(ipEndPoint);
             }
+
+            // 【v2.6.15 P0-1】若预算在候选枚举结束的瞬间到期（例如缓存为空直接返回），
+            // 必须在进入兜底/刷新之前退出：预算到期不是"IP 全坏"，不应触发 IP 刷新。
+            requestAborted.ThrowIfCancellationRequested();
 
             // 兜底：若候选全部被拉黑，则强制回退，把已拉黑的IP也试一轮。
             // 否则一次网络瞬断（WiFi抖动/网关重启）就能让某个域名的全部IP同时进黑名单，
@@ -271,7 +287,7 @@ namespace FastGithub.Http
             // 而不是靠并发抢跑——抢占只会更快地撞上风控。
             // 整个"找一个可用 IP"的过程封顶，避免串行逐个等超时叠加成分钟级挂起。
             using var totalTimeoutSource = new CancellationTokenSource(totalConnectBudget);
-            using var totalTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, totalTimeoutSource.Token);
+            using var totalTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, requestAborted, totalTimeoutSource.Token);
 
             // 【v2.6.8 P0 关键修复】单候选预算必须从"剩余总预算"里切，不能各用 ConnectBudget。
             //
@@ -339,6 +355,8 @@ namespace FastGithub.Http
                 {
                     // 上层（浏览器/调用方）主动取消：如实抛出，不记为IP 失败
                     cancellationToken.ThrowIfCancellationRequested();
+                    // 【v2.6.15 P0-1】请求整体预算到期：如实抛出，不记为IP 失败
+                    requestAborted.ThrowIfCancellationRequested();
 
                     // 总预算耗尽：说明这批候选整体不可用（或网络极慢），立即停止逐个试，
                     // 交给下面的"找不到可用IP → 触发刷新 + 重试"路径尽快恢复。
@@ -399,7 +417,12 @@ namespace FastGithub.Http
 
             try
             {
-                await this.domainResolver.RefreshAsync(CancellationToken.None);
+                // 【v2.6.15 P0-3】单域名故障只刷新该域名。
+                // 旧实现调 RefreshAsync() 对全部 25 个域名重解析测速+拉 hosts，
+                // 单域名失败触发数十次并发建连（探测风暴），属自我放大；
+                // 且全量刷新走全局状态，会重置其他域名的健康度反馈。
+                // 全量刷新保留给 /refresh-ip 手动入口。
+                await this.domainResolver.RefreshHostAsync(host, CancellationToken.None);
             }
             catch (Exception ex)
             {

@@ -59,6 +59,13 @@ namespace FastGithub.DomainResolve
         private readonly IMemoryCache dnsStateCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
         private readonly IMemoryCache dnsLookupCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
 
+        /// <summary>
+        /// 跟踪 dnsLookupCache 里实际写入过的 key，用于按域名定向失效
+        /// （MemoryCache 没有公开的 Keys 枚举，维护一份 key 集合成本极低且语义明确）。
+        /// 仅用于 InvalidateHost 定向清理；全量失效仍走 Compact。
+        /// </summary>
+        private readonly ConcurrentDictionary<string, byte> dnsLookupKeys = new(StringComparer.Ordinal);
+
         private readonly TimeSpan stateExpiration = TimeSpan.FromMinutes(5d);
         private readonly TimeSpan minTimeToLive = TimeSpan.FromSeconds(30d);
         private readonly TimeSpan maxTimeToLive = TimeSpan.FromMinutes(10d);
@@ -133,10 +140,33 @@ namespace FastGithub.DomainResolve
         public void InvalidateCache()
         {
             (this.dnsLookupCache as MemoryCache)?.Compact(1.0);
+            this.dnsLookupKeys.Clear();
 
             // DoH 有独立的正缓存（10 分钟），必须一并失效。
             // 漏掉这一句会导致"恢复"完全失效：重解析仍拿回同一批被阻断的 IP。
             this.dohResolver.InvalidateCache();
+        }
+
+        /// <summary>
+        /// 【v2.6.15 P0-3】只失效单个域名的解析缓存（供单域名恢复路径使用）。
+        /// 明文 DNS 的 lookupCache key 形如 "{dns}/{host}:{port}"，按域名后缀匹配删除；
+        /// DoH 侧使用其自身的按域名失效，避免影响其余 24 个域名。
+        /// </summary>
+        public void InvalidateHost(string host, int port)
+        {
+            if (this.dnsLookupCache is MemoryCache memoryCache)
+            {
+                var suffix = $"/{host}:{port}";
+                foreach (var key in this.dnsLookupKeys.Keys)
+                {
+                    if (key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        memoryCache.Remove(key);
+                        this.dnsLookupKeys.TryRemove(key, out _);
+                    }
+                }
+            }
+            this.dohResolver.InvalidateHost(host);
         }
 
         /// <summary>
@@ -354,7 +384,9 @@ namespace FastGithub.DomainResolve
 
             var key = dns.ToString();
             var semaphore = this.semaphoreSlims.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
-            await semaphore.WaitAsync(CancellationToken.None);
+            // 【v2.6.15 P0-1】等锁也响应调用方取消：原为 CancellationToken.None，
+            // 请求预算到期后仍会无限期等前一个探测释放信号量。
+            await semaphore.WaitAsync(cancellationToken);
 
             try
             {
@@ -387,7 +419,8 @@ namespace FastGithub.DomainResolve
         {
             var key = $"{dns}/{endPoint}";
             var semaphore = this.semaphoreSlims.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
-            await semaphore.WaitAsync(CancellationToken.None);
+            // 【v2.6.15 P0-1】等锁响应取消，理由同 IsDnsAvailableAsync。
+            await semaphore.WaitAsync(cancellationToken);
 
             try
             {
@@ -402,10 +435,15 @@ namespace FastGithub.DomainResolve
                 {
                     this.ReportPlainDnsHealthy(dns);
                 }
+                this.dnsLookupKeys.TryAdd(key, 0);
                 return this.dnsLookupCache.Set(key, result.Addresses, result.TimeToLive);
             }
             catch (OperationCanceledException)
             {
+                // 【v2.6.15 P0-1】调用方取消（请求预算到期/用户断开）必须向上传递，
+                // 否则解析阶段会无视请求预算继续轮询下一个 DNS 服务器。
+                cancellationToken.ThrowIfCancellationRequested();
+                // 内部超时（非调用方取消）：按"该 DNS 本次未答出"处理
                 return Array.Empty<IPAddress>();
             }
             catch (Exception ex)
@@ -430,6 +468,7 @@ namespace FastGithub.DomainResolve
                 }
 
                 var expiration = IsSocketException(ex) ? this.maxTimeToLive : this.minTimeToLive;
+                this.dnsLookupKeys.TryAdd(key, 0);
                 return this.dnsLookupCache.Set(key, Array.Empty<IPAddress>(), expiration);
             }
             finally

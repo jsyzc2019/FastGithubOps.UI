@@ -33,6 +33,15 @@ namespace FastGithub.DomainResolve
         Task<RefreshIpResult> RefreshAsync(CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// 【v2.6.15 P0-3】只刷新单个域名的IP（恢复作用域与故障作用域一致）。
+        /// 连接失败触发的自动恢复必须走本方法；全量刷新保留给手动入口。
+        /// </summary>
+        /// <param name="host">故障域名</param>
+        /// <param name="cancellationToken"></param>
+        /// <returns>是否完成了刷新（域名未纳入管理时为 false）</returns>
+        Task<bool> RefreshHostAsync(string host, CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// 刷新所有域名的IP（仅使用在线hosts源，不发起DNS查询）
         /// </summary>
         /// <param name="cancellationToken"></param>

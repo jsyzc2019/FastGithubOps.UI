@@ -102,6 +102,9 @@ namespace FastGithub
             failed += DohEndpointSelfTest.Run();
             failed += TelemetryPolicySelfTest.Run();
 
+            // 【v2.6.15】恢复策略：零值语义、单域名失效作用域、等待方预算独立生效
+            failed += RecoveryPolicySelfTest.Run();
+
             Console.WriteLine(failed == 0
                 ? "=== 自检全部通过 ==="
                 : $"=== 自检失败 {failed} 项 ===");

@@ -282,7 +282,7 @@ namespace FastGithub.DomainResolve
         /// 用 inflight 字典让后来者直接复用首个请求的 Task，查询次数从 N 降为 1。
         /// </para>
         /// </summary>
-        private readonly ConcurrentDictionary<string, Task<IReadOnlyList<IPAddress>>> inflight = new();
+        private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyList<IPAddress>>>> inflight = new();
 
         /// <summary>
         /// 各 DoH 端点的熔断状态。
@@ -545,6 +545,24 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
+        /// 【v2.6.15 P0-3】只失效单个域名的 DoH 缓存，供单域名恢复路径使用。
+        /// <para>
+        /// 全量刷新（<see cref="InvalidateCache"/>）会清空所有域名的正缓存、
+        /// 合流任务与退避计数，由"某一个域名连不上"触发时属于明显的自我放大。
+        /// 这里把作用域收敛到故障域名本身：清它的正/负缓存即可让它重新解析，
+        /// 其余域名照常复用缓存，不产生任何额外解析流量。
+        /// </para>
+        /// </summary>
+        public void InvalidateHost(string host)
+        {
+            this.positiveCache.TryRemove(host, out _);
+            this.negativeCache.TryRemove(host, out _);
+            // 让恢复解析真正重新发起，而不是合流到失效前仍在运行的旧查询。
+            // 旧任务完成时按 key/value 精确移除，不会误删这里新建的任务。
+            this.inflight.TryRemove(host, out _);
+        }
+
+        /// <summary>
         /// 通过 DoH 解析域名的 A / AAAA 记录
         /// </summary>
         /// <param name="host">域名</param>
@@ -566,20 +584,56 @@ namespace FastGithub.DomainResolve
             }
 
             // 【single-flight】同一 host 的并发查询合流为一次。
-            // 注意用 Task.Run 包装成"冷"任务再入字典：若直接用本协程的 Task，
-            // await 尚未完成时字典还没写入，并发者仍会各自发起查询（合流失效）。
-            var task = this.inflight.GetOrAdd(host, _ => Task.Run(
-                async () => await this.ResolveCoreAsync(host, cancellationToken),
-                CancellationToken.None));
+            // 用 Lazy<Task> 而不是直接 Task：ConcurrentDictionary.GetOrAdd 的工厂可能被
+            // 并发调用多次（即使最终只存入一个值），直接 Task.Run 会产生无人使用的孤儿任务。
+            // Lazy 保证只有最终存入字典的那个值被启动。
+            // <para>
+            // 【v2.6.15 P0-1】合流任务不携带任何调用方的令牌：它由首个到达者发起、
+            // 被所有并发者共享，若绑定首个调用方的令牌，该调用方一旦取消就会把其他人
+            // 一起拖垮。核心任务用 None 跑完，每个等待方各自用自己的令牌等待；
+            // 到期即抛取消，由请求链路映射为 504，不再让解析阶段吞掉 25s 预算。
+            // </para>
+            var lazy = this.inflight.GetOrAdd(host, _ => new Lazy<Task<IReadOnlyList<IPAddress>>>(
+                () => Task.Run(() => this.ResolveSharedAsync(host), CancellationToken.None)));
+            var task = lazy.Value;
+            this.TrackInflightTask(host, lazy);
 
+            return await task.WaitAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// 【v2.6.15 P0-1】登记合流任务的完成回调：等待方全部取消时，任务一完成
+        /// 也必须清理 inflight，否则缓存过期后后来者会复用早已完成的旧任务。
+        /// 按 (host, lazy) 精确移除，避免误删 InvalidateHost 后建立的新任务。
+        /// </summary>
+        internal void TrackInflightTask(string host, Lazy<Task<IReadOnlyList<IPAddress>>> lazy)
+        {
+            var task = lazy.Value;
+            _ = task.ContinueWith(
+                _ => this.inflight.TryRemove(new KeyValuePair<string, Lazy<Task<IReadOnlyList<IPAddress>>>>(host, lazy)),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        /// <summary>
+        /// 合流任务的包装：保证该共享任务**绝不以 Faulted 状态结束**。
+        /// <para>
+        /// 等待方可能先于任务超时离开（见 <see cref="ResolveAsync"/>），
+        /// 若此后核心任务抛出异常，将没有任何观察者，成为 UnobservedTaskException。
+        /// 这里统一吞掉非预期异常并记日志，保证任务结果只有"成功/空列表"两种。
+        /// </para>
+        /// </summary>
+        private async Task<IReadOnlyList<IPAddress>> ResolveSharedAsync(string host)
+        {
             try
             {
-                return await task;
+                return await this.ResolveCoreAsync(host, CancellationToken.None);
             }
-            finally
+            catch (Exception ex)
             {
-                // 只移除"自己登记的"那一个，避免误删后来者的新任务
-                this.inflight.TryRemove(new KeyValuePair<string, Task<IReadOnlyList<IPAddress>>>(host, task));
+                this.logger.LogWarning($"DoH 解析 {host} 的共享任务异常：{ex.Message}");
+                return Array.Empty<IPAddress>();
             }
         }
 
@@ -617,8 +671,30 @@ namespace FastGithub.DomainResolve
                 this.ReportNegative(host, out var backoff, out var isFirstFailure);
                 if (isFirstFailure)
                 {
+                    // 【v2.6.15 P2-1】首条失败带上聚合诊断：可用/熔断端点数与熔断剩余时间。
+                    // 六周累计 3,739 次"所有端点均不可用"没有可归因信息，无法区分
+                    // "全部端点在冷却"（环境级故障）与"端点恰好都请求失败"（瞬时抖动）。
+                    var now = DateTime.UtcNow;
+                    var blockedCount = 0;
+                    var nextUnblock = TimeSpan.MaxValue;
+                    foreach (var endpoint in Endpoints)
+                    {
+                        if (this.endpointHealth.TryGetValue(endpoint, out var state) &&
+                            state.BlockedUntil > now)
+                        {
+                            blockedCount++;
+                            var remain = state.BlockedUntil - now;
+                            if (remain < nextUnblock)
+                            {
+                                nextUnblock = remain;
+                            }
+                        }
+                    }
+                    var blockedDesc = blockedCount == 0
+                        ? "0 个熔断中"
+                        : $"{blockedCount}/{Endpoints.Length} 个熔断中，最早 {nextUnblock.TotalSeconds:F0}s 后恢复";
                     this.logger.LogWarning(
-                        $"DoH 解析 {host} 失败：所有端点均不可用，{backoff.TotalSeconds:F0} 秒后重试（连续失败将指数退避，上限 60 秒）");
+                        $"DoH 解析 {host} 失败：所有端点均不可用（{blockedDesc}），{backoff.TotalSeconds:F0} 秒后重试（连续失败将指数退避，上限 60 秒）");
                 }
                 else
                 {

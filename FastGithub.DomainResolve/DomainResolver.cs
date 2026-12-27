@@ -333,9 +333,9 @@ namespace FastGithub.DomainResolve
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private async Task SaveStateAsync(CancellationToken cancellationToken)
+        private async Task SaveStateAsync(CancellationToken cancellationToken, bool force = false)
         {
-            if (DateTime.UtcNow - this.lastSavedUtc < minSaveInterval)
+            if (force == false && DateTime.UtcNow - this.lastSavedUtc < minSaveInterval)
             {
                 return;
             }
@@ -347,13 +347,22 @@ namespace FastGithub.DomainResolve
 
             try
             {
+                // 【v2.6.15 P0-2】只落盘"已完成探测"的地址。
+                // 旧实现把探测不出耗时的地址写成 elapsedMilliseconds=0，
+                // 而 IPAddressService.Seed 又把 <=0 转成 1ms（比所有真实 RTT 都小），
+                // 于是未验证 IP 在重启后被当作最优排到队首（实测 26/180 个）。
+                // 零值必须显式定义语义：这里直接排除，落盘文件里不再出现 elapsed=0。
                 var items = this.dnsEndPointAddress
-                    .Where(item => item.Value.Length > 0)
                     .Select(item => new PersistedEndPoint(
                         item.Key,
-                        item.Value.Select(address => new PersistedAddress(
-                            address,
-                            this.addressService.TryGetElapsed(item.Key, address, out var elapsed) ? elapsed : TimeSpan.Zero)).ToArray()))
+                        item.Value
+                            .Select(address => this.addressService.TryGetElapsed(item.Key, address, out var elapsed)
+                                ? new PersistedAddress(address, elapsed)
+                                : null)
+                            .Where(addr => addr != null)
+                            .Select(addr => addr!)
+                            .ToArray()))
+                    .Where(item => item.Addresses.Count > 0)
                     .ToArray();
 
                 await this.persistence.WriteEndPointsAsync(items, cancellationToken);
@@ -401,11 +410,16 @@ namespace FastGithub.DomainResolve
                 onAddressCount(newAddresses.Length);
                 onDomainTested();
 
+                // 【v2.6.15 P1-1】比较前 3 个即可决定是否记日志（前 N 变化必有变化），
+                // 但**打印必须打完整池**——旧实现 Take(3) 后打印，
+                // 让人误以为候选池恒为 3 个，实际持久化文件里是 4~8 个。
                 var oldSegmentums = oldAddresses.Take(MAX_IP_COUNT);
                 var newSegmentums = newAddresses.Take(MAX_IP_COUNT);
                 if (oldSegmentums.SequenceEqual(newSegmentums) == false)
                 {
-                    var addressArray = string.Join(", ", newSegmentums.Select(item => item.ToString()));
+                    // 【v2.6.15 P1-1】打印完整候选池：Take(3) 只用于判断变化，
+                    // 打印若仍截断会掩盖真实池大小（真实为 4~8 个）。
+                    var addressArray = string.Join(", ", newAddresses.Select(item => item.ToString()));
                     this.logger.LogInformation($"{dnsEndPoint.Host}:{dnsEndPoint.Port}->[{addressArray}]");
                 }
             }
@@ -465,6 +479,53 @@ namespace FastGithub.DomainResolve
                 HostsError = hosts.Error,
                 HostsSource = hosts.Source,
             };
+        }
+
+        /// <summary>
+        /// 【v2.6.15 P0-3】只刷新单个域名的IP：单域名故障触发全量刷新属于自我放大。
+        /// <para>
+        /// 旧链路：HttpClientHandler 连不上 → RefreshAsync() → 对全部 25 个域名
+        /// 重解析+测速+拉 hosts。12-25 日志实测两秒内被触发多次，故障时反而制造
+        /// 数十次并发建连（探测风暴），进一步恶化连通性。
+        /// 本方法把恢复作用域收敛到故障域名：清它的解析缓存、重置健康度、
+        /// 重新解析测速并落盘；其余域名零影响。
+        /// 全量刷新仍保留给 /refresh-ip 手动入口（RefreshAsync/RefreshHostsAsync）。
+        /// </para>
+        /// </summary>
+        /// <param name="host">故障域名</param>
+        /// <param name="cancellationToken"></param>
+        /// <returns>是否完成了刷新</returns>
+        public async Task<bool> RefreshHostAsync(string host, CancellationToken cancellationToken = default)
+        {
+            var endPoint = new DnsEndPoint(host, 443);
+            if (this.dnsEndPointAddress.ContainsKey(endPoint) == false)
+            {
+                // 未纳入管理的域名（不在 appsettings 域名表里），无可刷新状态
+                return false;
+            }
+
+            this.logger.LogInformation($"触发 {host} 单域名IP刷新");
+
+            // 与全量刷新同语义，但只作用于该域名：
+            // 1) 解除该域名的IP拉黑（拉黑期内没有恢复路径）；
+            // 2) 清该域名的 DNS/DoH 解析缓存（否则重解析原样拿回同一批坏IP）；
+            // 3) 重新解析测速（复用探测缓存，不产生全量重探）。
+            this.healthTracker.Reset(host);
+            this.dnsClient.InvalidateHost(host, endPoint.Port);
+
+            var oldAddresses = this.dnsEndPointAddress[endPoint];
+            await this.TestSpeedOneAsync(
+                endPoint,
+                oldAddresses,
+                hostsOnly: false,
+                isColdStart: false,
+                cancellationToken,
+                onDomainTested: () => 0,
+                onAddressCount: _ => { });
+
+            // 刷新结果立即落盘（绕过 30s 节流：恢复动作的结果值得马上持久化）
+            await this.SaveStateAsync(cancellationToken, force: true);
+            return true;
         }
 
         /// <summary>

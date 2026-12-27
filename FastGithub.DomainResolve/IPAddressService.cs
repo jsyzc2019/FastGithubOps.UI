@@ -109,8 +109,15 @@ namespace FastGithub.DomainResolve
                 var ipEndPoint = new IPEndPoint(item.Address, endPoint.Port);
                 if (this.addressElapsedCache.TryGetValue<AddressElapsed>(ipEndPoint, out _) == false)
                 {
-                    var elapsed = item.Elapsed <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(1d) : item.Elapsed;
-                    this.addressElapsedCache.Set(ipEndPoint, new AddressElapsed(item.Address, elapsed), this.seededElapsedExpiration);
+                    // 【v2.6.15 P0-2】零值 = "从未探测成功"，不是"最快"。
+                    // 旧实现把 <=0 转成 1ms，让未验证 IP 排在已验证 IP 之前；
+                    // 同时兼容旧版落盘文件里残留的 elapsed=0 条目（直接跳过其耗时回填，
+                    // 该 IP 仍作为候选存在，只是不再被伪装成最优）。
+                    if (item.Elapsed <= TimeSpan.Zero)
+                    {
+                        continue;
+                    }
+                    this.addressElapsedCache.Set(ipEndPoint, new AddressElapsed(item.Address, item.Elapsed), this.seededElapsedExpiration);
                 }
             }
         }
@@ -243,8 +250,14 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 获取IP节点的时延（纯 TCP 握手探测）
-        /// <para>
+        /// 【v2.6.15 P0-2】零值语义判定（纯函数，供 PersistencePolicySelfTest 自检）：
+        /// elapsed <= 0 表示"从未探测成功"，绝不能当作有效耗时参与排序或落盘。
+        /// 历史缺陷：Seed 把 0 转成 1ms → 未验证 IP 排到队首（实测 26/180 个）。
+        /// </summary>
+        internal static bool IsVerifiedElapsed(TimeSpan elapsed) => elapsed > TimeSpan.Zero;
+
+        /// <summary>
+        /// 取当前域名生效的探测预算：优先按域名配置的 ConnectTimeout，否则用默认值。
         /// 【为何这里只做 TCP 握手，不做 TLS 握手】
         /// 早期版本在探测阶段也完成一次真实 TLS 握手，想借此淘汰"TCP 通但 TLS 被阻断"的IP。
         /// 但本方法是**后台每秒轮询**的高频路径（见 DomainResolveHostedService.testPeriodTimeSpan），
@@ -258,7 +271,6 @@ namespace FastGithub.DomainResolve
         /// 后台探测只负责给出轻量的相对时延，TCP 三次握手的开销与风控特征都远低于 TLS。
         /// </para>
         /// </summary>
-        /// </summary> 
         /// <param name="endPoint"></param>
         /// <param name="host">域名</param>
         /// <param name="cancellationToken"></param>
